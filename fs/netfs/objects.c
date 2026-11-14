@@ -188,6 +188,23 @@ void netfs_put_request(struct netfs_io_request *rreq, enum netfs_rreq_ref_trace 
 }
 
 /*
+ * Drop a ref and free the request at once if it was the last one, instead
+ * of in a work item (a wakeup and two context switches).  Only for a caller
+ * that may sleep and whose request never queued its collection work item.
+ */
+void netfs_put_request_sync(struct netfs_io_request *rreq, enum netfs_rreq_ref_trace what)
+{
+	unsigned int debug_id = rreq->debug_id;
+	bool dead;
+	int r;
+
+	dead = __refcount_dec_and_test(&rreq->ref, &r);
+	trace_netfs_rreq_ref(debug_id, r - 1, what);
+	if (dead)
+		netfs_free_request(&rreq->cleanup_work);
+}
+
+/*
  * Free a request (synchronously) that was just allocated but has
  * failed before it could be submitted.
  */
