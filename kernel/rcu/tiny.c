@@ -150,7 +150,15 @@ void rcu_qs(void)
 	local_irq_save(flags);
 	if (rcu_ctrlblk.donetail != rcu_ctrlblk.curtail) {
 		rcu_ctrlblk.donetail = rcu_ctrlblk.curtail;
-		raise_softirq_irqoff(RCU_SOFTIRQ);
+		/*
+		 * Only mark the softirq as pending: the context switch
+		 * that calls this would otherwise wake ksoftirqd, which
+		 * costs two more context switches. The callbacks run at
+		 * the next interrupt exit or local_bh_enable(), at the
+		 * latest at the next tick, or in do_idle() when the CPU
+		 * has nothing else to do.
+		 */
+		__raise_softirq_irqoff(RCU_SOFTIRQ);
 	}
 	WRITE_ONCE(rcu_ctrlblk.gp_seq, rcu_ctrlblk.gp_seq + 2);
 	local_irq_restore(flags);
