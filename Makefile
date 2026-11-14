@@ -1256,6 +1256,11 @@ ifdef CONFIG_LD_ORPHAN_WARN
 LDFLAGS_vmlinux += --orphan-handling=$(CONFIG_LD_ORPHAN_WARN_LEVEL)
 endif
 
+# The order of the functions in .text: make KERNEL_ORDER=<file> (lld)
+ifdef KERNEL_ORDER
+LDFLAGS_vmlinux += --symbol-ordering-file=$(KERNEL_ORDER) --no-warn-symbol-ordering
+endif
+
 # --emit-relocs is added by scripts/link-vmlinux.sh, for the final link only.
 ifneq ($(CONFIG_ARCH_VMLINUX_NEEDS_RELOCS),)
 LDFLAGS_vmlinux	+= --discard-none
