@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
+#include <linux/sizes.h>
 #include <linux/file.h>
 #include <linux/stat.h>
 #include <linux/string.h>
@@ -60,6 +61,13 @@ static inline int dt_type(struct p9_wstat *mistat)
 	return rettype;
 }
 
+/*
+ * A directory is read into a buffer of at most this size, not of msize:
+ * the buffer is allocated, zeroed and mapped page by page for each open
+ * directory, and most directories fit into a few pages.
+ */
+#define V9FS_RDIR_BUFLEN (SZ_16K - sizeof(struct p9_rdir))
+
 /**
  * v9fs_alloc_rdir_buf - Allocate buffer used for read and readdir
  * @filp: opened file structure
@@ -95,7 +103,7 @@ static int v9fs_dir_readdir(struct file *file, struct dir_context *ctx)
 	p9_debug(P9_DEBUG_VFS, "name %pD\n", file);
 	fid = file->private_data;
 
-	buflen = fid->clnt->msize - P9_IOHDRSZ;
+	buflen = min_t(int, fid->clnt->msize - P9_IOHDRSZ, V9FS_RDIR_BUFLEN);
 
 	rdir = v9fs_alloc_rdir_buf(file, buflen);
 	if (!rdir)
@@ -171,7 +179,7 @@ static int v9fs_dir_readdir_dotl(struct file *file, struct dir_context *ctx)
 	p9_debug(P9_DEBUG_VFS, "name %pD\n", file);
 	fid = file->private_data;
 
-	buflen = fid->clnt->msize - P9_READDIRHDRSZ;
+	buflen = min_t(int, fid->clnt->msize - P9_READDIRHDRSZ, V9FS_RDIR_BUFLEN);
 
 	rdir = v9fs_alloc_rdir_buf(file, buflen);
 	if (!rdir)
