@@ -3343,6 +3343,13 @@ static int lock_folio_maybe_drop_mmap(struct vm_fault *vmf, struct folio *folio,
 }
 
 /*
+ * The order of the folios that a page fault reads into the page cache of
+ * a file that supports large folios: 64 KiB, as exec_folio_order() of
+ * arm64, for code and for data (mmap read-around).
+ */
+#define MMAP_FOLIO_ORDER ilog2(SZ_64K >> PAGE_SHIFT)
+
+/*
  * Synchronous readahead happens when we don't even find a page in the page
  * cache at all.  We don't want to perform IO under the mmap sem, so if we have
  * to drop the mmap sem we return the file that was pinned in order for us to do
@@ -3444,7 +3451,7 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
 		const unsigned long end = vma_end_pgoff(vma);
 		unsigned long ra_end;
 
-		ra->order = exec_folio_order();
+		ra->order = max(exec_folio_order(), MMAP_FOLIO_ORDER);
 		ra->start = round_down(vmf->pgoff, 1UL << ra->order);
 		ra->start = max(ra->start, start);
 		ra_end = round_up(ra->start + ra->ra_pages, 1UL << ra->order);
@@ -3456,9 +3463,11 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
 		 * mmap read-around
 		 */
 		ra->start = max_t(long, 0, vmf->pgoff - ra->ra_pages / 2);
+		/* An aligned start, else the window begins with small folios. */
+		ra->start = round_down(ra->start, 1UL << MMAP_FOLIO_ORDER);
 		ra->size = ra->ra_pages;
 		ra->async_size = ra->ra_pages / 4;
-		ra->order = 0;
+		ra->order = MMAP_FOLIO_ORDER;
 	}
 
 	fpin = maybe_unlock_mmap_for_io(vmf, fpin);

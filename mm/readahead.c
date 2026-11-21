@@ -533,6 +533,28 @@ void page_cache_ra_order(struct readahead_control *ractl,
 		while (order > min_order && index + (1UL << order) - 1 > limit)
 			order--;
 		err = ra_alloc_folio(ractl, index, mark, order, gfp);
+		if (err == -EEXIST) {
+			/*
+			 * A folio is there already (the start of an ELF file
+			 * that was read with read(), or an earlier window).
+			 * Skip it and go on with large folios: falling back
+			 * to the order-0 readahead below would read the rest
+			 * of the window in single pages.
+			 */
+			struct folio *folio;
+			pgoff_t next = index + 1;
+
+			read_pages(ractl);
+			rcu_read_lock();
+			folio = xa_load(&mapping->i_pages, index);
+			if (folio && !xa_is_value(folio))
+				next = max(next, folio_next_index(folio));
+			rcu_read_unlock();
+			index = next;
+			ractl->_index = index;
+			err = 0;
+			continue;
+		}
 		if (err)
 			break;
 		index += 1UL << order;

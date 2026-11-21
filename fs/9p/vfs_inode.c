@@ -253,6 +253,9 @@ void v9fs_set_netfs_context(struct inode *inode)
 {
 	struct v9fs_inode *v9inode = V9FS_I(inode);
 	netfs_inode_init(&v9inode->netfs, &v9fs_req_ops, true);
+	if (S_ISREG(inode->i_mode) &&
+	    (v9fs_inode2v9ses(inode)->cache & CACHE_LOOSE))
+		mapping_set_large_folios(inode->i_mapping);
 }
 
 int v9fs_init_inode(struct v9fs_session_info *v9ses,
