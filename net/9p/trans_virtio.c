@@ -125,17 +125,13 @@ static void p9_virtio_close(struct p9_client *client)
  *
  */
 
-static void req_done(struct virtqueue *vq)
+/* Completes the answered requests; called with chan->lock held. */
+static bool p9_virtio_reap(struct virtio_chan *chan)
 {
-	struct virtio_chan *chan = vq->vdev->priv;
 	unsigned int len;
 	struct p9_req_t *req;
 	bool need_wakeup = false;
-	unsigned long flags;
 
-	p9_debug(P9_DEBUG_TRANS, ": request done\n");
-
-	spin_lock_irqsave(&chan->lock, flags);
 	while ((req = virtqueue_get_buf(chan->vq, &len)) != NULL) {
 		if (!chan->ring_bufs_avail) {
 			chan->ring_bufs_avail = 1;
@@ -147,8 +143,41 @@ static void req_done(struct virtqueue *vq)
 			p9_client_cb(chan->client, req, REQ_STATUS_RCVD);
 		}
 	}
+	return need_wakeup;
+}
+
+static void req_done(struct virtqueue *vq)
+{
+	struct virtio_chan *chan = vq->vdev->priv;
+	bool need_wakeup;
+	unsigned long flags;
+
+	p9_debug(P9_DEBUG_TRANS, ": request done\n");
+
+	spin_lock_irqsave(&chan->lock, flags);
+	need_wakeup = p9_virtio_reap(chan);
 	spin_unlock_irqrestore(&chan->lock, flags);
 	/* Wakeup if anyone waiting for VirtIO ring space. */
+	if (need_wakeup)
+		wake_up(chan->vc_wq);
+}
+
+/*
+ * Kick the device and complete what it answered at once, without an
+ * interrupt. A device that answers in the notify itself (v86) then raises
+ * no interrupt for the request; one that answers later gets the callback
+ * enabled again and interrupts as before.
+ */
+static void p9_virtio_kick(struct virtio_chan *chan, unsigned long flags)
+{
+	bool need_wakeup = false;
+
+	virtqueue_disable_cb(chan->vq);
+	virtqueue_kick(chan->vq);
+	do {
+		need_wakeup |= p9_virtio_reap(chan);
+	} while (!virtqueue_enable_cb(chan->vq));
+	spin_unlock_irqrestore(&chan->lock, flags);
 	if (need_wakeup)
 		wake_up(chan->vc_wq);
 }
@@ -298,8 +327,7 @@ req_retry:
 			return -EIO;
 		}
 	}
-	virtqueue_kick(chan->vq);
-	spin_unlock_irqrestore(&chan->lock, flags);
+	p9_virtio_kick(chan, flags);
 
 	p9_debug(P9_DEBUG_TRANS, "virtio request kicked\n");
 	return 0;
@@ -526,8 +554,7 @@ req_retry_pinned:
 			goto err_out;
 		}
 	}
-	virtqueue_kick(chan->vq);
-	spin_unlock_irqrestore(&chan->lock, flags);
+	p9_virtio_kick(chan, flags);
 	kicked = 1;
 	p9_debug(P9_DEBUG_TRANS, "virtio request kicked\n");
 	err = io_wait_event_killable(req->wq,
