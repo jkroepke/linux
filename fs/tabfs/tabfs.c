@@ -1,0 +1,930 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * tabfs: the file system of a pod whose kernel shares its memory with the
+ * host (a WebAssembly kernel).
+ *
+ * The host writes an index of the image into the memory of the kernel at
+ * mount: one entry per file with its name, mode, owner, time, link target
+ * and where its data is (a blob of the host, usually a layer of the image,
+ * and an offset). The children of a directory are a range of entries. A
+ * directory becomes dentries and inodes when it is first looked into; from
+ * then on it lives in the dentry cache like a directory of ramfs, and every
+ * operation on names and attributes is the one of libfs. No call of the host
+ * for lookup, stat, readdir, readlink, open, create, rename, unlink, chmod.
+ *
+ * Only file data crosses. The data of the image is read from the blob into
+ * the pages of the page cache, a readahead window per call. A page that was
+ * written is written back to a store of the host (by inode and page) and
+ * can be reclaimed then; such a page is read from the store again. fsync
+ * does nothing: the store of the host lives as long as the kernel.
+ */
+#include <linux/fs.h>
+#include <linux/fs_context.h>
+#include <linux/fs_parser.h>
+#include <linux/pagemap.h>
+#include <linux/writeback.h>
+#include <linux/backing-dev.h>
+#include <linux/statfs.h>
+#include <linux/slab.h>
+#include <linux/mm.h>
+#include <linux/falloc.h>
+#include <linux/interrupt.h>
+#include <linux/wait.h>
+#include <linux/xarray.h>
+#include <linux/init.h>
+#include <linux/module.h>
+#include <linux/seq_file.h>
+#include <asm/host.h>
+#include <asm/hostdev.h>
+
+#define TABFS_MAGIC	0x54414246	/* "FBAT" in memory: 'F','B','A','T' */
+#define TABFS_VERSION	1
+#define TABFS_SEGS	64
+#define TABFS_TOKENS	32
+
+struct tabfs_hdr {
+	__le32 magic;
+	__le32 version;
+	__le32 nent;
+	__le32 names;		/* offset of the strings, each ends with 0 */
+	__le32 total;		/* size of the index */
+	__le32 bytes_lo;	/* sum of the file sizes */
+	__le32 bytes_hi;
+	__le32 size_kb;		/* what statfs reports as the size, KiB; 0: the memory */
+};
+
+struct tabfs_ent {
+	__le32 name;		/* offset in the strings */
+	__le16 namelen;
+	__le16 mode;
+	__le32 uid;
+	__le32 gid;
+	__le32 mtime;
+	__le32 nlink;
+	__le32 a;		/* dir: first child; file: blob; symlink: target (offset in the strings) */
+	__le32 b;		/* dir: number of children; file: offset in the blob, low */
+	__le32 c;		/* file: offset in the blob, high */
+	__le32 size_lo;
+	__le32 size_hi;
+	__le32 link;		/* hard links: the first entry of the inode + 1 in all its entries, else 0 */
+};
+
+struct tabfs_seg {
+	__le64 addr;
+	__le32 len;
+	__le32 pad;
+};
+
+/*
+ * tabfs_index: with len 0 the size of index @id, else it is copied to @buf.
+ * tabfs_read: reads blob @blob from the offset into the segments; > 0 done,
+ * 0 the answer follows (the interrupt, then tabfs_done gives the token and
+ * the errno in @status), < 0 errno.
+ * tabfs_store / tabfs_load: one page of an inode to and from the store of
+ * the host; load returns 0 when the store does not have the page.
+ * tabfs_drop: forgets the pages of an inode from page @from on.
+ */
+WASM_HOSTDEV(tabfs_index) int wasm_host_tabfs_index(u32 id, wasm_ptr_t buf, u32 len);
+WASM_HOSTDEV(tabfs_read) int wasm_host_tabfs_read(u32 blob, u32 off_lo, u32 off_hi,
+		wasm_ptr_t segs, u32 n, u32 token);
+WASM_HOSTDEV(tabfs_done) int wasm_host_tabfs_done(wasm_ptr_t status);
+WASM_HOSTDEV(tabfs_store) void wasm_host_tabfs_store(u32 ino, u32 pgoff, wasm_ptr_t page);
+WASM_HOSTDEV(tabfs_load) int wasm_host_tabfs_load(u32 ino, u32 pgoff, wasm_ptr_t page);
+WASM_HOSTDEV(tabfs_drop) void wasm_host_tabfs_drop(u32 ino, u32 from);
+
+struct tabfs_sb {
+	u32 index;			/* option: the index of the host */
+	u64 size;			/* option: what statfs reports, bytes */
+	void *data;
+	const struct tabfs_ent *ents;
+	const char *names;
+	u32 nent;
+	atomic64_t bytes;		/* sum of the sizes of the files */
+	struct xarray links;		/* link id -> inode with several names */
+};
+
+struct tabfs_inode {
+	u32 blob;
+	u64 blob_off;
+	u64 backed;		/* bytes of the file that are in the blob */
+	u32 first, count;	/* a directory: the children that are not dentries yet */
+	u32 link;
+	bool populated;
+	bool stored;		/* the store of the host has pages */
+	bool own_link;
+	struct mutex lock;
+	struct inode vfs_inode;
+};
+
+static struct kmem_cache *tabfs_inode_cachep;
+static atomic_t tabfs_next_ino = ATOMIC_INIT(16);
+
+static const struct inode_operations tabfs_dir_iops;
+static const struct inode_operations tabfs_file_iops;
+static const struct file_operations tabfs_dir_fops;
+static const struct file_operations tabfs_file_fops;
+static const struct address_space_operations tabfs_aops;
+
+static inline struct tabfs_inode *TABFS_I(struct inode *inode)
+{
+	return container_of(inode, struct tabfs_inode, vfs_inode);
+}
+
+/* ---- reads of the host that answer later ---- */
+
+static DECLARE_WAIT_QUEUE_HEAD(tabfs_wq);
+static unsigned long tabfs_busy, tabfs_ready;
+static int tabfs_status[TABFS_TOKENS];
+static bool tabfs_irq;
+
+static irqreturn_t tabfs_interrupt(int irq, void *data)
+{
+	int token, status = 0;
+
+	while ((token = wasm_host_tabfs_done(WASM_PTR(&status))) >= 0) {
+		if (token >= TABFS_TOKENS)
+			continue;
+		tabfs_status[token] = status;
+		set_bit(token, &tabfs_ready);
+	}
+	wake_up_all(&tabfs_wq);
+	return IRQ_HANDLED;
+}
+
+static int tabfs_host_read(u32 blob, u64 off, struct tabfs_seg *segs, u32 n)
+{
+	unsigned int token;
+	int r;
+
+	for (;;) {
+		token = find_first_zero_bit(&tabfs_busy, TABFS_TOKENS);
+		if (token < TABFS_TOKENS && !test_and_set_bit(token, &tabfs_busy))
+			break;
+		wait_event(tabfs_wq, tabfs_busy != ~0UL >> (BITS_PER_LONG - TABFS_TOKENS));
+	}
+	clear_bit(token, &tabfs_ready);
+	r = wasm_host_tabfs_read(blob, (u32)off, (u32)(off >> 32), WASM_PTR(segs), n, token);
+	if (!r) {
+		wait_event(tabfs_wq, test_bit(token, &tabfs_ready));
+		r = tabfs_status[token] ? -EIO : 1;
+	}
+	clear_bit(token, &tabfs_busy);
+	wake_up_all(&tabfs_wq);
+	return r < 0 ? -EIO : 0;
+}
+
+/* ---- data ---- */
+
+static int tabfs_fill(struct inode *inode, struct folio *folio)
+{
+	struct tabfs_inode *ti = TABFS_I(inode);
+	void *addr = folio_address(folio);
+	loff_t pos = folio_pos(folio);
+	size_t n = 0;
+
+	if (ti->stored && wasm_host_tabfs_load(inode->i_ino, folio->index, WASM_PTR(addr)) > 0)
+		goto done;
+	if (pos < ti->backed) {
+		struct tabfs_seg seg;
+		int err;
+
+		n = min_t(u64, PAGE_SIZE, ti->backed - pos);
+		seg.addr = cpu_to_le64((unsigned long)addr);
+		seg.len = cpu_to_le32(n);
+		seg.pad = 0;
+		err = tabfs_host_read(ti->blob, ti->blob_off + pos, &seg, 1);
+		if (err)
+			return err;
+	}
+	if (n < PAGE_SIZE)
+		memset(addr + n, 0, PAGE_SIZE - n);
+done:
+	folio_mark_uptodate(folio);
+	return 0;
+}
+
+static int tabfs_read_folio(struct file *file, struct folio *folio)
+{
+	int err = tabfs_fill(folio->mapping->host, folio);
+
+	folio_unlock(folio);
+	return err;
+}
+
+static void tabfs_readahead(struct readahead_control *rac)
+{
+	struct inode *inode = rac->mapping->host;
+	struct tabfs_inode *ti = TABFS_I(inode);
+	struct folio *folio;
+
+	if (ti->stored) {
+		while ((folio = readahead_folio(rac))) {
+			tabfs_fill(inode, folio);
+			folio_unlock(folio);
+		}
+		return;
+	}
+	for (;;) {
+		struct folio *batch[TABFS_SEGS];
+		struct tabfs_seg segs[TABFS_SEGS];
+		unsigned int n = 0, nsegs = 0, i;
+		loff_t start = 0;
+		int err = 0;
+
+		while (n < TABFS_SEGS && (folio = readahead_folio(rac))) {
+			void *addr = folio_address(folio);
+			loff_t pos = folio_pos(folio);
+			size_t len = pos < ti->backed ? min_t(u64, PAGE_SIZE, ti->backed - pos) : 0;
+
+			if (len < PAGE_SIZE)
+				memset(addr + len, 0, PAGE_SIZE - len);
+			if (len) {
+				if (!nsegs)
+					start = pos;
+				segs[nsegs].addr = cpu_to_le64((unsigned long)addr);
+				segs[nsegs].len = cpu_to_le32(len);
+				segs[nsegs].pad = 0;
+				nsegs++;
+			}
+			batch[n++] = folio;
+		}
+		if (!n)
+			break;
+		if (nsegs)
+			err = tabfs_host_read(ti->blob, ti->blob_off + start, segs, nsegs);
+		for (i = 0; i < n; i++) {
+			if (!err)
+				folio_mark_uptodate(batch[i]);
+			folio_unlock(batch[i]);
+		}
+	}
+}
+
+static int tabfs_write_begin(const struct kiocb *iocb, struct address_space *mapping,
+			     loff_t pos, unsigned int len, struct folio **foliop,
+			     void **fsdata)
+{
+	struct folio *folio;
+
+	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT, FGP_WRITEBEGIN,
+				    mapping_gfp_mask(mapping));
+	if (IS_ERR(folio))
+		return PTR_ERR(folio);
+	if (!folio_test_uptodate(folio) && len != folio_size(folio)) {
+		int err = tabfs_fill(mapping->host, folio);
+
+		if (err) {
+			folio_unlock(folio);
+			folio_put(folio);
+			return err;
+		}
+	}
+	*foliop = folio;
+	return 0;
+}
+
+static int tabfs_write_end(const struct kiocb *iocb, struct address_space *mapping,
+			   loff_t pos, unsigned int len, unsigned int copied,
+			   struct folio *folio, void *fsdata)
+{
+	struct inode *inode = mapping->host;
+	struct tabfs_sb *sbi = inode->i_sb->s_fs_info;
+
+	if (!folio_test_uptodate(folio)) {
+		if (copied < len) {
+			folio_unlock(folio);
+			folio_put(folio);
+			return 0;
+		}
+		folio_mark_uptodate(folio);
+	}
+	if (pos + copied > i_size_read(inode)) {
+		atomic64_add(pos + copied - i_size_read(inode), &sbi->bytes);
+		i_size_write(inode, pos + copied);
+	}
+	folio_mark_dirty(folio);
+	folio_unlock(folio);
+	folio_put(folio);
+	return copied;
+}
+
+static int tabfs_writepages(struct address_space *mapping, struct writeback_control *wbc)
+{
+	struct inode *inode = mapping->host;
+	struct folio *folio = NULL;
+	int err = 0;
+
+	while ((folio = writeback_iter(mapping, wbc, folio, &err))) {
+		TABFS_I(inode)->stored = true;
+		wasm_host_tabfs_store(inode->i_ino, folio->index, WASM_PTR(folio_address(folio)));
+		folio_start_writeback(folio);
+		folio_unlock(folio);
+		folio_end_writeback(folio);
+	}
+	return err;
+}
+
+static const struct address_space_operations tabfs_aops = {
+	.read_folio	= tabfs_read_folio,
+	.readahead	= tabfs_readahead,
+	.write_begin	= tabfs_write_begin,
+	.write_end	= tabfs_write_end,
+	.writepages	= tabfs_writepages,
+	.dirty_folio	= filemap_dirty_folio,
+	.migrate_folio	= filemap_migrate_folio,
+};
+
+/* O_DIRECT is taken and goes through the page cache: the "disk" is memory of the host */
+static int tabfs_open(struct inode *inode, struct file *file)
+{
+	file->f_mode |= FMODE_CAN_ODIRECT;
+	return generic_file_open(inode, file);
+}
+
+static ssize_t tabfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	iocb->ki_flags &= ~IOCB_DIRECT;
+	return generic_file_read_iter(iocb, to);
+}
+
+static ssize_t tabfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	iocb->ki_flags &= ~IOCB_DIRECT;
+	return generic_file_write_iter(iocb, from);
+}
+
+static void tabfs_set_size(struct inode *inode, loff_t size)
+{
+	struct tabfs_sb *sbi = inode->i_sb->s_fs_info;
+	struct tabfs_inode *ti = TABFS_I(inode);
+	loff_t old = i_size_read(inode);
+	struct folio *folio = NULL;
+
+	if (size == old)
+		return;
+	/*
+	 * A page that the store of the host has keeps its bytes behind the new
+	 * end there: bring it in, the truncate zeroes them, and it is dirty.
+	 */
+	if (size < old && ti->stored && (size & ~PAGE_MASK)) {
+		folio = read_mapping_folio(inode->i_mapping, size >> PAGE_SHIFT, NULL);
+		if (IS_ERR(folio))
+			folio = NULL;
+	}
+	truncate_setsize(inode, size);
+	if (folio) {
+		folio_lock(folio);
+		if (folio->mapping)
+			folio_mark_dirty(folio);
+		folio_unlock(folio);
+		folio_put(folio);
+	}
+	if (size < old) {
+		if (ti->backed > size)
+			ti->backed = size;
+		if (ti->stored)
+			wasm_host_tabfs_drop(inode->i_ino, DIV_ROUND_UP(size, PAGE_SIZE));
+	}
+	atomic64_add(size - old, &sbi->bytes);
+}
+
+static int tabfs_setattr(const struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *iattr)
+{
+	struct inode *inode = d_inode(dentry);
+	int err;
+
+	err = setattr_prepare(idmap, dentry, iattr);
+	if (err)
+		return err;
+	if ((iattr->ia_valid & ATTR_SIZE) && S_ISREG(inode->i_mode)) {
+		if (iattr->ia_size != i_size_read(inode))
+			inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
+		tabfs_set_size(inode, iattr->ia_size);
+	}
+	setattr_copy(idmap, inode, iattr);
+	return 0;
+}
+
+static long tabfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
+{
+	struct inode *inode = file_inode(file);
+
+	/* there are no blocks to reserve: only the size can change */
+	if (mode & ~FALLOC_FL_KEEP_SIZE)
+		return -EOPNOTSUPP;
+	inode_lock(inode);
+	if (!(mode & FALLOC_FL_KEEP_SIZE) && offset + len > i_size_read(inode)) {
+		tabfs_set_size(inode, offset + len);
+		inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
+	}
+	inode_unlock(inode);
+	return 0;
+}
+
+static const struct file_operations tabfs_file_fops = {
+	.open		= tabfs_open,
+	.read_iter	= tabfs_read_iter,
+	.write_iter	= tabfs_write_iter,
+	.mmap_prepare	= generic_file_mmap_prepare,
+	.fsync		= noop_fsync,
+	.splice_read	= filemap_splice_read,
+	.splice_write	= iter_file_splice_write,
+	.llseek		= generic_file_llseek,
+	.fallocate	= tabfs_fallocate,
+};
+
+static const struct inode_operations tabfs_file_iops = {
+	.setattr	= tabfs_setattr,
+	.getattr	= simple_getattr,
+};
+
+static const struct inode_operations tabfs_special_iops = {
+	.setattr	= tabfs_setattr,
+	.getattr	= simple_getattr,
+};
+
+static const struct inode_operations tabfs_symlink_iops = {
+	.get_link	= simple_get_link,
+	.setattr	= tabfs_setattr,
+	.getattr	= simple_getattr,
+};
+
+/* ---- inodes ---- */
+
+static struct inode *tabfs_new_inode(struct super_block *sb, const struct inode *dir,
+				     umode_t mode, dev_t dev)
+{
+	struct inode *inode = new_inode(sb);
+
+	if (!inode)
+		return NULL;
+	inode->i_ino = atomic_inc_return(&tabfs_next_ino);
+	/* writeback only knows inodes that are hashed */
+	insert_inode_hash(inode);
+	inode_init_owner(&nop_mnt_idmap, inode, dir, mode);
+	inode->i_mapping->a_ops = &tabfs_aops;
+	mapping_set_gfp_mask(inode->i_mapping, GFP_HIGHUSER);
+	simple_inode_init_ts(inode);
+	TABFS_I(inode)->populated = true;
+	switch (mode & S_IFMT) {
+	default:
+		inode->i_op = &tabfs_special_iops;
+		init_special_inode(inode, mode, dev);
+		break;
+	case S_IFREG:
+		inode->i_op = &tabfs_file_iops;
+		inode->i_fop = &tabfs_file_fops;
+		break;
+	case S_IFDIR:
+		inode->i_op = &tabfs_dir_iops;
+		inode->i_fop = &tabfs_dir_fops;
+		inc_nlink(inode);
+		break;
+	case S_IFLNK:
+		inode->i_op = &tabfs_symlink_iops;
+		break;
+	}
+	return inode;
+}
+
+/* the inode of an entry of the index */
+static struct inode *tabfs_iget(struct super_block *sb, u32 idx)
+{
+	struct tabfs_sb *sbi = sb->s_fs_info;
+	const struct tabfs_ent *e = &sbi->ents[idx];
+	u32 link = le32_to_cpu(e->link);
+	umode_t mode = le16_to_cpu(e->mode);
+	struct tabfs_inode *ti;
+	struct inode *inode;
+	struct timespec64 ts = { .tv_sec = le32_to_cpu(e->mtime) };
+
+	if (link) {
+		inode = xa_load(&sbi->links, link);
+		if (inode && igrab(inode))
+			return inode;
+	}
+	inode = tabfs_new_inode(sb, NULL, mode, 0);
+	if (!inode)
+		return NULL;
+	ti = TABFS_I(inode);
+	inode->i_mode = mode;
+	i_uid_write(inode, le32_to_cpu(e->uid));
+	i_gid_write(inode, le32_to_cpu(e->gid));
+	inode_set_atime_to_ts(inode, ts);
+	inode_set_mtime_to_ts(inode, ts);
+	inode_set_ctime_to_ts(inode, ts);
+	set_nlink(inode, max_t(u32, le32_to_cpu(e->nlink), 1));
+	switch (mode & S_IFMT) {
+	case S_IFREG:
+		ti->blob = le32_to_cpu(e->a);
+		ti->blob_off = le32_to_cpu(e->b) | (u64)le32_to_cpu(e->c) << 32;
+		ti->backed = le32_to_cpu(e->size_lo) | (u64)le32_to_cpu(e->size_hi) << 32;
+		inode->i_size = ti->backed;
+		break;
+	case S_IFDIR:
+		ti->first = le32_to_cpu(e->a);
+		ti->count = le32_to_cpu(e->b);
+		ti->populated = !ti->count;
+		break;
+	case S_IFLNK:
+		inode->i_link = (char *)sbi->names + le32_to_cpu(e->a);
+		inode->i_size = le32_to_cpu(e->size_lo);
+		break;
+	}
+	if (link) {
+		ti->link = link;
+		xa_store(&sbi->links, link, inode, GFP_KERNEL);
+	}
+	return inode;
+}
+
+/* the children of a directory of the index become dentries */
+static int tabfs_populate(struct inode *dir, struct dentry *parent)
+{
+	struct tabfs_sb *sbi = dir->i_sb->s_fs_info;
+	struct tabfs_inode *ti = TABFS_I(dir);
+	int err = 0;
+
+	if (ti->populated)
+		return 0;
+	mutex_lock(&ti->lock);
+	while (ti->count) {
+		const struct tabfs_ent *e = &sbi->ents[ti->first];
+		struct inode *inode;
+		struct dentry *dentry;
+
+		inode = tabfs_iget(dir->i_sb, ti->first);
+		if (!inode) {
+			err = -ENOMEM;
+			break;
+		}
+		dentry = d_alloc_name(parent, sbi->names + le32_to_cpu(e->name));
+		if (!dentry) {
+			iput(inode);
+			err = -ENOMEM;
+			break;
+		}
+		d_make_persistent(dentry, inode);
+		dput(dentry);
+		ti->first++;
+		ti->count--;
+	}
+	if (!err)
+		ti->populated = true;
+	mutex_unlock(&ti->lock);
+	return err;
+}
+
+static struct dentry *tabfs_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
+{
+	struct tabfs_inode *ti = TABFS_I(dir);
+
+	if (ti->first) {
+		struct dentry *found;
+		int err = tabfs_populate(dir, dentry->d_parent);
+
+		if (err)
+			return ERR_PTR(err);
+		/* this lookup may have begun before the directory had its dentries */
+		found = d_lookup(dentry->d_parent, &dentry->d_name);
+		if (found)
+			return found;
+	}
+	return simple_lookup(dir, dentry, flags);
+}
+
+static int tabfs_readdir(struct file *file, struct dir_context *ctx)
+{
+	int err = tabfs_populate(file_inode(file), file->f_path.dentry);
+
+	return err ? err : dcache_readdir(file, ctx);
+}
+
+static int tabfs_mknod(const struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
+		       umode_t mode, dev_t dev)
+{
+	struct inode *inode = tabfs_new_inode(dir->i_sb, dir, mode, dev);
+
+	if (!inode)
+		return -ENOSPC;
+	d_make_persistent(dentry, inode);
+	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
+	return 0;
+}
+
+static struct dentry *tabfs_mkdir(const struct mnt_idmap *idmap, struct inode *dir,
+				  struct dentry *dentry, umode_t mode)
+{
+	int err = tabfs_mknod(idmap, dir, dentry, mode | S_IFDIR, 0);
+
+	if (!err)
+		inc_nlink(dir);
+	return ERR_PTR(err);
+}
+
+static int tabfs_create(const struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
+			umode_t mode)
+{
+	return tabfs_mknod(idmap, dir, dentry, mode | S_IFREG, 0);
+}
+
+static int tabfs_symlink(const struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
+			 const char *symname)
+{
+	struct inode *inode;
+	char *link = kstrdup(symname, GFP_KERNEL);
+
+	if (!link)
+		return -ENOMEM;
+	inode = tabfs_new_inode(dir->i_sb, dir, S_IFLNK | 0777, 0);
+	if (!inode) {
+		kfree(link);
+		return -ENOSPC;
+	}
+	inode->i_link = link;
+	inode->i_size = strlen(link);
+	TABFS_I(inode)->own_link = true;
+	d_make_persistent(dentry, inode);
+	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
+	return 0;
+}
+
+static int tabfs_tmpfile(const struct mnt_idmap *idmap, struct inode *dir, struct file *file,
+			 umode_t mode)
+{
+	struct inode *inode = tabfs_new_inode(dir->i_sb, dir, mode, 0);
+
+	if (!inode)
+		return -ENOSPC;
+	d_tmpfile(file, inode);
+	return finish_open_simple(file, 0);
+}
+
+static int tabfs_rmdir(struct inode *dir, struct dentry *dentry)
+{
+	int err = tabfs_populate(d_inode(dentry), dentry);
+
+	return err ? err : simple_rmdir(dir, dentry);
+}
+
+static int tabfs_rename(const struct mnt_idmap *idmap, struct inode *old_dir,
+			struct dentry *old_dentry, struct inode *new_dir,
+			struct dentry *new_dentry, unsigned int flags)
+{
+	if (d_really_is_positive(new_dentry) && d_is_dir(new_dentry)) {
+		int err = tabfs_populate(d_inode(new_dentry), new_dentry);
+
+		if (err)
+			return err;
+	}
+	return simple_rename(idmap, old_dir, old_dentry, new_dir, new_dentry, flags);
+}
+
+static const struct inode_operations tabfs_dir_iops = {
+	.create		= tabfs_create,
+	.lookup		= tabfs_lookup,
+	.link		= simple_link,
+	.unlink		= simple_unlink,
+	.symlink	= tabfs_symlink,
+	.mkdir		= tabfs_mkdir,
+	.rmdir		= tabfs_rmdir,
+	.mknod		= tabfs_mknod,
+	.rename		= tabfs_rename,
+	.tmpfile	= tabfs_tmpfile,
+	.setattr	= tabfs_setattr,
+	.getattr	= simple_getattr,
+};
+
+static const struct file_operations tabfs_dir_fops = {
+	.open		= dcache_dir_open,
+	.release	= dcache_dir_close,
+	.llseek		= dcache_dir_lseek,
+	.read		= generic_read_dir,
+	.iterate_shared	= tabfs_readdir,
+	.fsync		= noop_fsync,
+};
+
+/* ---- the super block ---- */
+
+static struct inode *tabfs_alloc_inode(struct super_block *sb)
+{
+	struct tabfs_inode *ti = alloc_inode_sb(sb, tabfs_inode_cachep, GFP_KERNEL);
+
+	if (!ti)
+		return NULL;
+	ti->blob = 0;
+	ti->blob_off = 0;
+	ti->backed = 0;
+	ti->first = ti->count = ti->link = 0;
+	ti->populated = ti->stored = ti->own_link = false;
+	return &ti->vfs_inode;
+}
+
+static void tabfs_free_inode(struct inode *inode)
+{
+	if (TABFS_I(inode)->own_link)
+		kfree(inode->i_link);
+	kmem_cache_free(tabfs_inode_cachep, TABFS_I(inode));
+}
+
+static void tabfs_evict_inode(struct inode *inode)
+{
+	struct tabfs_sb *sbi = inode->i_sb->s_fs_info;
+	struct tabfs_inode *ti = TABFS_I(inode);
+
+	truncate_inode_pages_final(&inode->i_data);
+	clear_inode(inode);
+	if (ti->stored)
+		wasm_host_tabfs_drop(inode->i_ino, 0);
+	if (S_ISREG(inode->i_mode) && !inode->i_nlink)
+		atomic64_sub(inode->i_size, &sbi->bytes);
+	if (ti->link)
+		xa_erase(&sbi->links, ti->link);
+}
+
+static int tabfs_statfs(struct dentry *dentry, struct kstatfs *buf)
+{
+	struct tabfs_sb *sbi = dentry->d_sb->s_fs_info;
+	u64 used = max_t(s64, atomic64_read(&sbi->bytes), 0);
+	u64 size = sbi->size ? sbi->size : (u64)totalram_pages() << PAGE_SHIFT;
+
+	used = min(used, size);
+	buf->f_type = TABFS_MAGIC;
+	buf->f_bsize = PAGE_SIZE;
+	buf->f_namelen = NAME_MAX;
+	buf->f_blocks = size >> PAGE_SHIFT;
+	buf->f_bfree = buf->f_bavail = (size - used) >> PAGE_SHIFT;
+	buf->f_files = 1 << 20;
+	buf->f_ffree = (1 << 20) - min_t(u32, sbi->nent, 1 << 19);
+	return 0;
+}
+
+static int tabfs_show_options(struct seq_file *m, struct dentry *root)
+{
+	struct tabfs_sb *sbi = root->d_sb->s_fs_info;
+
+	seq_printf(m, ",index=%u", sbi->index);
+	if (sbi->size)
+		seq_printf(m, ",size=%lluk", sbi->size >> 10);
+	return 0;
+}
+
+static const struct super_operations tabfs_sops = {
+	.alloc_inode	= tabfs_alloc_inode,
+	.free_inode	= tabfs_free_inode,
+	.evict_inode	= tabfs_evict_inode,
+	.drop_inode	= inode_just_drop,
+	.statfs		= tabfs_statfs,
+	.show_options	= tabfs_show_options,
+};
+
+enum { Opt_index, Opt_size };
+
+static const struct fs_parameter_spec tabfs_parameters[] = {
+	fsparam_u32("index", Opt_index),
+	fsparam_string("size", Opt_size),
+	{}
+};
+
+static int tabfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
+{
+	struct tabfs_sb *sbi = fc->s_fs_info;
+	struct fs_parse_result result;
+	int opt;
+
+	opt = fs_parse(fc, tabfs_parameters, param, &result);
+	if (opt == -ENOPARAM) {
+		opt = vfs_parse_fs_param_source(fc, param);
+		return opt == -ENOPARAM ? 0 : opt;
+	}
+	if (opt < 0)
+		return opt;
+	switch (opt) {
+	case Opt_index:
+		sbi->index = result.uint_32;
+		break;
+	case Opt_size:
+		sbi->size = memparse(param->string, NULL);
+		break;
+	}
+	return 0;
+}
+
+static int tabfs_fill_super(struct super_block *sb, struct fs_context *fc)
+{
+	struct tabfs_sb *sbi = sb->s_fs_info;
+	const struct tabfs_hdr *hdr;
+	struct inode *inode;
+	int size, err;
+
+	size = wasm_host_tabfs_index(sbi->index, 0, 0);
+	if (size < 0)
+		return size;
+	if (size < sizeof(*hdr) + sizeof(struct tabfs_ent))
+		return -EINVAL;
+	sbi->data = kvmalloc(size, GFP_KERNEL);
+	if (!sbi->data)
+		return -ENOMEM;
+	err = wasm_host_tabfs_index(sbi->index, WASM_PTR(sbi->data), size);
+	if (err < 0)
+		return err;
+	hdr = sbi->data;
+	sbi->nent = le32_to_cpu(hdr->nent);
+	if (le32_to_cpu(hdr->magic) != TABFS_MAGIC || le32_to_cpu(hdr->version) != TABFS_VERSION ||
+	    !sbi->nent || le32_to_cpu(hdr->total) != size ||
+	    le32_to_cpu(hdr->names) > size ||
+	    (u64)sbi->nent * sizeof(struct tabfs_ent) + sizeof(*hdr) > le32_to_cpu(hdr->names) ||
+	    ((char *)sbi->data)[size - 1])
+		return -EINVAL;
+	sbi->ents = sbi->data + sizeof(*hdr);
+	sbi->names = sbi->data + le32_to_cpu(hdr->names);
+	atomic64_set(&sbi->bytes, le32_to_cpu(hdr->bytes_lo) | (u64)le32_to_cpu(hdr->bytes_hi) << 32);
+	xa_init(&sbi->links);
+	if (!sbi->size)
+		sbi->size = (u64)le32_to_cpu(hdr->size_kb) << 10;
+
+	sb->s_maxbytes = MAX_LFS_FILESIZE;
+	sb->s_blocksize = PAGE_SIZE;
+	sb->s_blocksize_bits = PAGE_SHIFT;
+	sb->s_magic = TABFS_MAGIC;
+	sb->s_op = &tabfs_sops;
+	sb->s_d_flags = DCACHE_DONTCACHE;
+	sb->s_time_gran = 1;
+	err = super_setup_bdi(sb);
+	if (err)
+		return err;
+	sb->s_bdi->ra_pages = TABFS_SEGS;
+	sb->s_bdi->io_pages = TABFS_SEGS;
+
+	inode = tabfs_iget(sb, 0);
+	if (inode && !S_ISDIR(inode->i_mode)) {
+		iput(inode);
+		return -EINVAL;
+	}
+	sb->s_root = d_make_root(inode);
+	return sb->s_root ? 0 : -ENOMEM;
+}
+
+static int tabfs_get_tree(struct fs_context *fc)
+{
+	return get_tree_nodev(fc, tabfs_fill_super);
+}
+
+static void tabfs_free_fc(struct fs_context *fc)
+{
+	kfree(fc->s_fs_info);
+}
+
+static const struct fs_context_operations tabfs_context_ops = {
+	.free		= tabfs_free_fc,
+	.parse_param	= tabfs_parse_param,
+	.get_tree	= tabfs_get_tree,
+};
+
+static int tabfs_init_fs_context(struct fs_context *fc)
+{
+	struct tabfs_sb *sbi = kzalloc(sizeof(*sbi), GFP_KERNEL);
+
+	if (!sbi)
+		return -ENOMEM;
+	fc->s_fs_info = sbi;
+	fc->ops = &tabfs_context_ops;
+	return 0;
+}
+
+static void tabfs_kill_sb(struct super_block *sb)
+{
+	struct tabfs_sb *sbi = sb->s_fs_info;
+
+	kill_anon_super(sb);
+	if (sbi) {
+		kvfree(sbi->data);
+		kfree(sbi);
+	}
+}
+
+static struct file_system_type tabfs_fs_type = {
+	.name		= "tabfs",
+	.init_fs_context = tabfs_init_fs_context,
+	.parameters	= tabfs_parameters,
+	.kill_sb	= tabfs_kill_sb,
+};
+
+static void tabfs_init_once(void *p)
+{
+	struct tabfs_inode *ti = p;
+
+	mutex_init(&ti->lock);
+	inode_init_once(&ti->vfs_inode);
+}
+
+static int __init tabfs_init(void)
+{
+	tabfs_inode_cachep = kmem_cache_create("tabfs_inode", sizeof(struct tabfs_inode), 0,
+					       SLAB_RECLAIM_ACCOUNT | SLAB_ACCOUNT, tabfs_init_once);
+	if (!tabfs_inode_cachep)
+		return -ENOMEM;
+	tabfs_irq = !request_irq(WASM_IRQ_TABFS, tabfs_interrupt, 0, "tabfs", NULL);
+	return register_filesystem(&tabfs_fs_type);
+}
+fs_initcall(tabfs_init);
