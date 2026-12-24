@@ -16,22 +16,22 @@ exists to build its pod kernel; nothing here goes upstream.
 **Never delete or move a tag.** It is the source of a kernel that
 tabernetes has shipped, and the GPL asks for it.
 
-## What happens on its own
+## Stable releases
 
-`.github/workflows/tabernetes.yaml` builds every push to a branch and
-releases it when the kernel changed. Once a day it also merges the newest
-stable release of the series (`merge-stable.sh`), builds it, and only then
-pushes the merge and releases. GitHub runs the daily job on the default
-branch only, so the newest series is the default branch.
-
-The job fails when a stable release conflicts with our commits, or when the
-function order is stale. Merge by hand then:
+Nothing here runs on a schedule. The maintenance of tabernetes (its skill
+`.claude/skills/tabernetes-maintenance`) merges the newest stable release of
+the series and pushes it. `.github/workflows/tabernetes.yaml` then builds the
+branch, as after every push, and releases it when the kernel changed.
 
 ```bash
 git clone --depth 1 -b tabernetes/7.4-x86 https://github.com/jkroepke/linux
 cd linux
-tabernetes/merge-stable.sh     # lists the files that conflict
+tabernetes/merge-stable.sh
+git push
 ```
+
+The script lists the files that conflict with our commits; merge by hand
+then. The build fails when the function order is stale (`kernel-order.md`).
 
 ## Files
 
@@ -61,4 +61,3 @@ docker build --build-context kernel=<this tree>/out/kernel --output type=local,d
    `git cherry-pick --first-parent --no-merges v7.4..tabernetes/7.4-x86`.
 2. Check the function order (`kernel-order.md`) and renew it if needed.
 3. Push the branch, wait for its release, and update tabernetes.
-4. Make it the default branch once tabernetes runs it.

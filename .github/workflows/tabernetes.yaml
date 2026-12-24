@@ -10,10 +10,6 @@ on:
   pull_request:
     branches:
       - "tabernetes/*-x86"
-  # GitHub runs it on the default branch only: the newest series.
-  schedule:
-    - cron: "23 4 * * *"
-  workflow_dispatch:
 
 permissions: {}
 
@@ -41,13 +37,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Merge the newest stable release
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          tabernetes/merge-stable.sh
 
       # A new release when the kernel differs from the last one, not for a
       # change of the workflow or the docs.
@@ -89,12 +78,6 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/out/release/kernel.tar.gz
-
-      # Only now, so a release that does not build leaves the branch alone.
-      - name: Push the merge
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: |
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
 
       - name: Release
         if: steps.version.outputs.build == 'true' && github.event_name != 'pull_request'

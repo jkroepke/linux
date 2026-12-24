@@ -33,4 +33,5 @@ if ! tree=$(git merge-tree --write-tree --name-only --merge-base="$base_commit" 
   echo "$new conflicts with the patches of this branch, merge it by hand" >&2
   exit 1
 fi
-git reset -q --hard "$(git commit-tree -p HEAD -p "$new^{commit}" -m "Merge Linux $new" "$tree")"
+git reset -q --hard "$(git commit-tree -p HEAD -p "$new^{commit}" -m "Merge Linux $new" \
+  -m "Signed-off-by: $(git config user.name) <$(git config user.email)>" "$tree")"
