@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/init.h>
+#include <linux/kobject.h>
 #include <linux/kernel.h>
 #include <linux/console.h>
 #include <linux/memblock.h>
@@ -165,3 +166,13 @@ const struct seq_operations cpuinfo_op = {
 	.stop	= c_stop,
 	.show	= show_cpuinfo,
 };
+
+/*
+ * Without the block layer there is no /sys/block, but programs that list the
+ * disks (mongod) expect the directory: a pod has none.
+ */
+static int __init wasm_no_disks_init(void)
+{
+	return kobject_create_and_add("block", NULL) ? 0 : -ENOMEM;
+}
+fs_initcall(wasm_no_disks_init);

@@ -19,13 +19,6 @@ if BLK_DEV
 source "drivers/block/null_blk/Kconfig"
 source "drivers/block/rnull/Kconfig"
 
-config WASM_BLK
-	bool "Block devices of the host of a WebAssembly kernel"
-	depends on WASM
-	help
-	  /dev/wblk0 and so on: files of the host. A request is one call of
-	  the host with the addresses of the pages, without a queue.
-
 config BLK_DEV_FD
 	tristate "Normal floppy disk support"
 	depends on ARCH_MAY_HAVE_PC_FDC
