@@ -3,14 +3,17 @@
  * tabfs: the file system of a pod whose kernel shares its memory with the
  * host (a WebAssembly kernel).
  *
- * The host writes an index of the image into the memory of the kernel at
- * mount: one entry per file with its name, mode, owner, time, link target
- * and where its data is (a blob of the host, usually a layer of the image,
- * and an offset). The children of a directory are a range of entries. A
- * directory becomes dentries and inodes when it is first looked into; from
- * then on it lives in the dentry cache like a directory of ramfs, and every
- * operation on names and attributes is the one of libfs. No call of the host
- * for lookup, stat, readdir, readlink, open, create, rename, unlink, chmod.
+ * The host writes the indexes of the layers of the image into the memory of
+ * the kernel at mount, the top layer first: one entry per file with its
+ * name, mode, owner, time, link target and the offset of its data in the
+ * blob of the layer. The children of a directory are a range of entries. An
+ * index is made once per layer (when it is pulled); nothing is merged for a
+ * pod. A directory becomes dentries and inodes when it is first looked into:
+ * then the ranges of the layers that have it are merged, with the whiteouts
+ * and opaque directories of the OCI image format. From then on it lives in
+ * the dentry cache like a directory of ramfs, and every operation on names
+ * and attributes is the one of libfs. No call of the host for lookup, stat,
+ * readdir, readlink, open, create, rename, unlink, chmod.
  *
  * Only file data crosses. The data of the image is read from the blob into
  * the pages of the page cache, a readahead window per call. A page that was
@@ -31,6 +34,7 @@
 #include <linux/interrupt.h>
 #include <linux/wait.h>
 #include <linux/xarray.h>
+#include <linux/stringhash.h>
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/seq_file.h>
@@ -38,7 +42,10 @@
 #include <asm/hostdev.h>
 
 #define TABFS_MAGIC	0x54414246	/* "FBAT" in memory: 'F','B','A','T' */
-#define TABFS_VERSION	1
+#define TABFS_VERSION	2
+#define TABFS_LAYERS	192
+#define TABFS_OPAQUE	1	/* flags of a directory: what lower layers have in it is hidden */
+#define TABFS_IMPLICIT	2	/* the layer has no entry for it, only files below */
 #define TABFS_SEGS	64
 #define TABFS_TOKENS	32
 
@@ -51,17 +58,19 @@ struct tabfs_hdr {
 	__le32 bytes_lo;	/* sum of the file sizes */
 	__le32 bytes_hi;
 	__le32 size_kb;		/* what statfs reports as the size, KiB; 0: the memory */
+	__le32 blob;		/* the blob of the host with the data of the files */
+	__le32 pad;
 };
 
 struct tabfs_ent {
 	__le32 name;		/* offset in the strings */
 	__le16 namelen;
-	__le16 mode;
+	__le16 mode;		/* 0: a whiteout, the name is gone in the layers below */
 	__le32 uid;
 	__le32 gid;
 	__le32 mtime;
-	__le32 nlink;
-	__le32 a;		/* dir: first child; file: blob; symlink: target (offset in the strings) */
+	__le32 nlink;		/* dir: flags */
+	__le32 a;		/* dir: first child; symlink: target (offset in the strings) */
 	__le32 b;		/* dir: number of children; file: offset in the blob, low */
 	__le32 c;		/* file: offset in the blob, high */
 	__le32 size_lo;
@@ -76,7 +85,8 @@ struct tabfs_seg {
 };
 
 /*
- * tabfs_index: with len 0 the size of index @id, else it is copied to @buf.
+ * tabfs_index: with len 0 the size of the index of layer @layer (0 is the
+ * top) of mount @id, else it is copied to @buf; -ENOENT behind the last.
  * tabfs_read: reads blob @blob from the offset into the segments; > 0 done,
  * 0 the answer follows (the interrupt, then tabfs_done gives the token and
  * the errno in @status), < 0 errno.
@@ -84,7 +94,7 @@ struct tabfs_seg {
  * the host; load returns 0 when the store does not have the page.
  * tabfs_drop: forgets the pages of an inode from page @from on.
  */
-WASM_HOSTDEV(tabfs_index) int wasm_host_tabfs_index(u32 id, wasm_ptr_t buf, u32 len);
+WASM_HOSTDEV(tabfs_index) int wasm_host_tabfs_index(u32 id, u32 layer, wasm_ptr_t buf, u32 len);
 WASM_HOSTDEV(tabfs_read) int wasm_host_tabfs_read(u32 blob, u32 off_lo, u32 off_hi,
 		wasm_ptr_t segs, u32 n, u32 token);
 WASM_HOSTDEV(tabfs_done) int wasm_host_tabfs_done(wasm_ptr_t status);
@@ -95,10 +105,17 @@ WASM_HOSTDEV(tabfs_drop) void wasm_host_tabfs_drop(u32 ino, u32 from);
 struct tabfs_sb {
 	u32 index;			/* option: the index of the host */
 	u64 size;			/* option: what statfs reports, bytes */
-	void *data;
-	const struct tabfs_ent *ents;
-	const char *names;
+	struct tabfs_layer {
+		void *data;
+		const struct tabfs_ent *ents;
+		const char *names;
+		u32 nent;
+		u32 blob;
+		u32 base;	/* of the ids of its hard links */
+	} *layers;
+	u32 nlayers;
 	u32 nent;
+	struct mutex lock;		/* directories get their dentries one at a time */
 	atomic64_t bytes;		/* sum of the sizes of the files */
 	struct xarray links;		/* link id -> inode with several names */
 };
@@ -107,12 +124,15 @@ struct tabfs_inode {
 	u32 blob;
 	u64 blob_off;
 	u64 backed;		/* bytes of the file that are in the blob */
-	u32 first, count;	/* a directory: the children that are not dentries yet */
+	struct tabfs_range {	/* a directory: its children in the layers, not dentries yet */
+		u32 layer, first, count;
+	} *ranges;
+	u32 nranges;
 	u32 link;
 	bool populated;
+	bool opaque, implicit;
 	bool stored;		/* the store of the host has pages */
 	bool own_link;
-	struct mutex lock;
 	struct inode vfs_inode;
 };
 
@@ -487,18 +507,53 @@ static struct inode *tabfs_new_inode(struct super_block *sb, const struct inode 
 	return inode;
 }
 
-/* the inode of an entry of the index */
-static struct inode *tabfs_iget(struct super_block *sb, u32 idx)
+static void tabfs_attrs(struct inode *inode, const struct tabfs_ent *e)
+{
+	struct timespec64 ts = { .tv_sec = le32_to_cpu(e->mtime) };
+
+	inode->i_mode = le16_to_cpu(e->mode);
+	i_uid_write(inode, le32_to_cpu(e->uid));
+	i_gid_write(inode, le32_to_cpu(e->gid));
+	inode_set_atime_to_ts(inode, ts);
+	inode_set_mtime_to_ts(inode, ts);
+	inode_set_ctime_to_ts(inode, ts);
+}
+
+/* a directory is in one more layer below */
+static void tabfs_add_range(struct tabfs_inode *ti, u32 layer, const struct tabfs_ent *e)
+{
+	u32 flags = le32_to_cpu(e->nlink);
+
+	if (ti->opaque || !ti->ranges)
+		return;
+	if (ti->implicit && !(flags & TABFS_IMPLICIT)) {
+		tabfs_attrs(&ti->vfs_inode, e);
+		ti->implicit = false;
+	}
+	if (le32_to_cpu(e->b)) {
+		ti->ranges[ti->nranges].layer = layer;
+		ti->ranges[ti->nranges].first = le32_to_cpu(e->a);
+		ti->ranges[ti->nranges].count = le32_to_cpu(e->b);
+		ti->nranges++;
+		ti->populated = false;
+	}
+	if (flags & TABFS_OPAQUE)
+		ti->opaque = true;
+}
+
+/* the inode of an entry of the index of a layer */
+static struct inode *tabfs_iget(struct super_block *sb, u32 layer, u32 idx)
 {
 	struct tabfs_sb *sbi = sb->s_fs_info;
-	const struct tabfs_ent *e = &sbi->ents[idx];
+	const struct tabfs_layer *l = &sbi->layers[layer];
+	const struct tabfs_ent *e = &l->ents[idx];
 	u32 link = le32_to_cpu(e->link);
 	umode_t mode = le16_to_cpu(e->mode);
 	struct tabfs_inode *ti;
 	struct inode *inode;
-	struct timespec64 ts = { .tv_sec = le32_to_cpu(e->mtime) };
 
 	if (link) {
+		link += l->base;
 		inode = xa_load(&sbi->links, link);
 		if (inode && igrab(inode))
 			return inode;
@@ -507,27 +562,29 @@ static struct inode *tabfs_iget(struct super_block *sb, u32 idx)
 	if (!inode)
 		return NULL;
 	ti = TABFS_I(inode);
-	inode->i_mode = mode;
-	i_uid_write(inode, le32_to_cpu(e->uid));
-	i_gid_write(inode, le32_to_cpu(e->gid));
-	inode_set_atime_to_ts(inode, ts);
-	inode_set_mtime_to_ts(inode, ts);
-	inode_set_ctime_to_ts(inode, ts);
-	set_nlink(inode, max_t(u32, le32_to_cpu(e->nlink), 1));
+	tabfs_attrs(inode, e);
 	switch (mode & S_IFMT) {
 	case S_IFREG:
-		ti->blob = le32_to_cpu(e->a);
+		set_nlink(inode, max_t(u32, le32_to_cpu(e->nlink), 1));
+		ti->blob = l->blob;
 		ti->blob_off = le32_to_cpu(e->b) | (u64)le32_to_cpu(e->c) << 32;
 		ti->backed = le32_to_cpu(e->size_lo) | (u64)le32_to_cpu(e->size_hi) << 32;
 		inode->i_size = ti->backed;
 		break;
 	case S_IFDIR:
-		ti->first = le32_to_cpu(e->a);
-		ti->count = le32_to_cpu(e->b);
-		ti->populated = !ti->count;
+		/* the links of a directory are known when it has its dentries: 1 as long as they are not */
+		set_nlink(inode, 1);
+		ti->ranges = kmalloc_array(sbi->nlayers - layer, sizeof(*ti->ranges), GFP_KERNEL);
+		if (!ti->ranges) {
+			iput(inode);
+			return NULL;
+		}
+		ti->implicit = true;
+		tabfs_add_range(ti, layer, e);
+		ti->implicit = le32_to_cpu(e->nlink) & TABFS_IMPLICIT;
 		break;
 	case S_IFLNK:
-		inode->i_link = (char *)sbi->names + le32_to_cpu(e->a);
+		inode->i_link = (char *)l->names + le32_to_cpu(e->a);
 		inode->i_size = le32_to_cpu(e->size_lo);
 		break;
 	}
@@ -538,40 +595,84 @@ static struct inode *tabfs_iget(struct super_block *sb, u32 idx)
 	return inode;
 }
 
-/* the children of a directory of the index become dentries */
+#define TABFS_WHITEOUTS	256
+
+/*
+ * The children of a directory become dentries: what its layers have, the
+ * upper before the lower. A name that an upper layer has or deleted hides
+ * the ones below; a directory in several layers gets the ranges of all.
+ */
 static int tabfs_populate(struct inode *dir, struct dentry *parent)
 {
 	struct tabfs_sb *sbi = dir->i_sb->s_fs_info;
 	struct tabfs_inode *ti = TABFS_I(dir);
+	struct { const char *name; u32 len, range; } *wh = NULL;
+	u32 r, i, nwh = 0, subdirs = 0;
 	int err = 0;
 
 	if (ti->populated)
 		return 0;
-	mutex_lock(&ti->lock);
-	while (ti->count) {
-		const struct tabfs_ent *e = &sbi->ents[ti->first];
-		struct inode *inode;
-		struct dentry *dentry;
+	mutex_lock(&sbi->lock);
+	for (r = 0; !ti->populated && r < ti->nranges && !err; r++) {
+		const struct tabfs_layer *l = &sbi->layers[ti->ranges[r].layer];
 
-		inode = tabfs_iget(dir->i_sb, ti->first);
-		if (!inode) {
-			err = -ENOMEM;
-			break;
+		for (i = ti->ranges[r].first; i < ti->ranges[r].first + ti->ranges[r].count; i++) {
+			const struct tabfs_ent *e = &l->ents[i];
+			struct qstr q = QSTR_INIT(l->names + le32_to_cpu(e->name), le16_to_cpu(e->namelen));
+			umode_t mode = le16_to_cpu(e->mode);
+			struct dentry *dentry;
+			struct inode *inode;
+			u32 w;
+
+			if (r) {
+				for (w = 0; w < nwh; w++)
+					if (wh[w].range < r && wh[w].len == q.len && !memcmp(wh[w].name, q.name, q.len))
+						break;
+				if (w < nwh)
+					continue;
+				q.hash = full_name_hash(parent, q.name, q.len);
+				dentry = d_lookup(parent, &q);
+				if (dentry) {
+					if (d_is_dir(dentry) && S_ISDIR(mode))
+						tabfs_add_range(TABFS_I(d_inode(dentry)), ti->ranges[r].layer, e);
+					dput(dentry);
+					continue;
+				}
+			}
+			if (!mode) {
+				if (!wh)
+					wh = kmalloc_array(TABFS_WHITEOUTS, sizeof(*wh), GFP_KERNEL);
+				if (wh && nwh < TABFS_WHITEOUTS) {
+					wh[nwh].name = q.name;
+					wh[nwh].len = q.len;
+					wh[nwh++].range = r;
+				}
+				continue;
+			}
+			inode = tabfs_iget(dir->i_sb, ti->ranges[r].layer, i);
+			if (!inode) {
+				err = -ENOMEM;
+				break;
+			}
+			dentry = d_alloc_name(parent, q.name);
+			if (!dentry) {
+				iput(inode);
+				err = -ENOMEM;
+				break;
+			}
+			d_make_persistent(dentry, inode);
+			dput(dentry);
+			if (S_ISDIR(mode))
+				subdirs++;
 		}
-		dentry = d_alloc_name(parent, sbi->names + le32_to_cpu(e->name));
-		if (!dentry) {
-			iput(inode);
-			err = -ENOMEM;
-			break;
-		}
-		d_make_persistent(dentry, inode);
-		dput(dentry);
-		ti->first++;
-		ti->count--;
 	}
-	if (!err)
+	if (!err && !ti->populated) {
+		set_nlink(dir, 2 + subdirs);
+		ti->nranges = 0;
 		ti->populated = true;
-	mutex_unlock(&ti->lock);
+	}
+	mutex_unlock(&sbi->lock);
+	kfree(wh);
 	return err;
 }
 
@@ -579,7 +680,7 @@ static struct dentry *tabfs_lookup(struct inode *dir, struct dentry *dentry, uns
 {
 	struct tabfs_inode *ti = TABFS_I(dir);
 
-	if (ti->first) {
+	if (ti->ranges) {
 		struct dentry *found;
 		int err = tabfs_populate(dir, dentry->d_parent);
 
@@ -715,8 +816,10 @@ static struct inode *tabfs_alloc_inode(struct super_block *sb)
 	ti->blob = 0;
 	ti->blob_off = 0;
 	ti->backed = 0;
-	ti->first = ti->count = ti->link = 0;
+	ti->ranges = NULL;
+	ti->nranges = ti->link = 0;
 	ti->populated = ti->stored = ti->own_link = false;
+	ti->opaque = ti->implicit = false;
 	return &ti->vfs_inode;
 }
 
@@ -724,6 +827,7 @@ static void tabfs_free_inode(struct inode *inode)
 {
 	if (TABFS_I(inode)->own_link)
 		kfree(inode->i_link);
+	kfree(TABFS_I(inode)->ranges);
 	kmem_cache_free(tabfs_inode_cachep, TABFS_I(inode));
 }
 
@@ -816,32 +920,48 @@ static int tabfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	const struct tabfs_hdr *hdr;
 	struct inode *inode;
 	int size, err;
+	u32 n;
 
-	size = wasm_host_tabfs_index(sbi->index, 0, 0);
-	if (size < 0)
-		return size;
-	if (size < sizeof(*hdr) + sizeof(struct tabfs_ent))
-		return -EINVAL;
-	sbi->data = kvmalloc(size, GFP_KERNEL);
-	if (!sbi->data)
-		return -ENOMEM;
-	err = wasm_host_tabfs_index(sbi->index, WASM_PTR(sbi->data), size);
-	if (err < 0)
-		return err;
-	hdr = sbi->data;
-	sbi->nent = le32_to_cpu(hdr->nent);
-	if (le32_to_cpu(hdr->magic) != TABFS_MAGIC || le32_to_cpu(hdr->version) != TABFS_VERSION ||
-	    !sbi->nent || le32_to_cpu(hdr->total) != size ||
-	    le32_to_cpu(hdr->names) > size ||
-	    (u64)sbi->nent * sizeof(struct tabfs_ent) + sizeof(*hdr) > le32_to_cpu(hdr->names) ||
-	    ((char *)sbi->data)[size - 1])
-		return -EINVAL;
-	sbi->ents = sbi->data + sizeof(*hdr);
-	sbi->names = sbi->data + le32_to_cpu(hdr->names);
-	atomic64_set(&sbi->bytes, le32_to_cpu(hdr->bytes_lo) | (u64)le32_to_cpu(hdr->bytes_hi) << 32);
+	mutex_init(&sbi->lock);
 	xa_init(&sbi->links);
-	if (!sbi->size)
-		sbi->size = (u64)le32_to_cpu(hdr->size_kb) << 10;
+	sbi->layers = kcalloc(TABFS_LAYERS, sizeof(*sbi->layers), GFP_KERNEL);
+	if (!sbi->layers)
+		return -ENOMEM;
+	for (n = 0; n < TABFS_LAYERS; n++) {
+		struct tabfs_layer *l = &sbi->layers[n];
+
+		size = wasm_host_tabfs_index(sbi->index, n, 0, 0);
+		if (size < 0) {
+			if (!n)
+				return size;
+			break;
+		}
+		if (size < sizeof(*hdr) + sizeof(struct tabfs_ent))
+			return -EINVAL;
+		l->data = kvmalloc(size, GFP_KERNEL);
+		sbi->nlayers = n + 1;
+		if (!l->data)
+			return -ENOMEM;
+		err = wasm_host_tabfs_index(sbi->index, n, WASM_PTR(l->data), size);
+		if (err < 0)
+			return err;
+		hdr = l->data;
+		l->nent = le32_to_cpu(hdr->nent);
+		if (le32_to_cpu(hdr->magic) != TABFS_MAGIC || le32_to_cpu(hdr->version) != TABFS_VERSION ||
+		    !l->nent || le32_to_cpu(hdr->total) != size ||
+		    le32_to_cpu(hdr->names) > size ||
+		    (u64)l->nent * sizeof(struct tabfs_ent) + sizeof(*hdr) > le32_to_cpu(hdr->names) ||
+		    ((char *)l->data)[size - 1])
+			return -EINVAL;
+		l->ents = l->data + sizeof(*hdr);
+		l->names = l->data + le32_to_cpu(hdr->names);
+		l->blob = le32_to_cpu(hdr->blob);
+		l->base = sbi->nent;
+		sbi->nent += l->nent + 1;
+		atomic64_add(le32_to_cpu(hdr->bytes_lo) | (u64)le32_to_cpu(hdr->bytes_hi) << 32, &sbi->bytes);
+		if (!sbi->size)
+			sbi->size = (u64)le32_to_cpu(hdr->size_kb) << 10;
+	}
 
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 	sb->s_blocksize = PAGE_SIZE;
@@ -856,11 +976,12 @@ static int tabfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_bdi->ra_pages = TABFS_SEGS;
 	sb->s_bdi->io_pages = TABFS_SEGS;
 
-	inode = tabfs_iget(sb, 0);
-	if (inode && !S_ISDIR(inode->i_mode)) {
-		iput(inode);
-		return -EINVAL;
-	}
+	for (n = 0; n < sbi->nlayers; n++)
+		if (!S_ISDIR(le16_to_cpu(sbi->layers[n].ents[0].mode)))
+			return -EINVAL;
+	inode = tabfs_iget(sb, 0, 0);
+	for (n = 1; inode && n < sbi->nlayers; n++)
+		tabfs_add_range(TABFS_I(inode), n, &sbi->layers[n].ents[0]);
 	sb->s_root = d_make_root(inode);
 	return sb->s_root ? 0 : -ENOMEM;
 }
@@ -898,7 +1019,11 @@ static void tabfs_kill_sb(struct super_block *sb)
 
 	kill_anon_super(sb);
 	if (sbi) {
-		kvfree(sbi->data);
+		u32 n;
+
+		for (n = 0; sbi->layers && n < sbi->nlayers; n++)
+			kvfree(sbi->layers[n].data);
+		kfree(sbi->layers);
 		kfree(sbi);
 	}
 }
@@ -914,7 +1039,6 @@ static void tabfs_init_once(void *p)
 {
 	struct tabfs_inode *ti = p;
 
-	mutex_init(&ti->lock);
 	inode_init_once(&ti->vfs_inode);
 }
 
