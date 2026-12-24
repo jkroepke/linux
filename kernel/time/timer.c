@@ -62,6 +62,11 @@ __visible u64 jiffies_64 __cacheline_aligned_in_smp = INITIAL_JIFFIES;
 
 EXPORT_SYMBOL(jiffies_64);
 
+#ifdef CONFIG_WASM
+/* no linker script: jiffies is the low word of jiffies_64 by an alias */
+extern unsigned long volatile jiffies __attribute__((alias("jiffies_64")));
+#endif
+
 /*
  * The timer wheel has LVL_DEPTH array levels. Each level provides an array of
  * LVL_SIZE buckets. Each level is driven by its own clock and therefore each

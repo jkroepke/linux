@@ -12,7 +12,10 @@ compress-$(CONFIG_INITRAMFS_COMPRESSION_LZO)	:= lzo
 compress-$(CONFIG_INITRAMFS_COMPRESSION_LZ4)	:= lz4
 compress-$(CONFIG_INITRAMFS_COMPRESSION_ZSTD)	:= zstd
 
+# wasm: the host loads the initramfs, the assembler has no .incbin section
+ifndef CONFIG_WASM
 obj-$(CONFIG_BLK_DEV_INITRD) := initramfs_data.o
+endif
 
 $(obj)/initramfs_data.o: $(obj)/initramfs_inc_data
 
