@@ -32,13 +32,6 @@ config NET_9P_VIRTIO
 	  This builds support for a transports between
 	  guest partitions and a host partition.
 
-config NET_9P_WASM
-	depends on WASM
-	bool "9P Transport to the host of a WebAssembly kernel"
-	help
-	  The host answers a request in the call that hands it over, and
-	  reads and writes file data in the pages of the page cache.
-
 config NET_9P_VSOCK
 	depends on NET_9P_FD
 	depends on VSOCKETS

@@ -434,31 +434,6 @@ static void netfs_read_to_pagecache(struct netfs_io_request *rreq)
 	cmpxchg(&rreq->error, 0, ret);
 }
 
-/*
- * Collect the results of a readahead request in the caller when its reads
- * completed while they were issued (9p over virtio answers at once on a VM),
- * and hand the collection to a work item only for reads that are still in
- * flight. A work item costs a wakeup and two context switches per request,
- * and the reader waits for the folio locks that the collection releases.
- */
-static bool netfs_readahead_collect(struct netfs_io_request *rreq)
-{
-	if (netfs_check_rreq_in_progress(rreq) && netfs_read_collection(rreq)) {
-		/* Drop the ref from the NETFS_RREQ_IN_PROGRESS flag. */
-		netfs_put_request(rreq, netfs_rreq_trace_put_work_ip);
-		return true;
-	}
-
-	/* Reads that complete from now on queue the work item.  Queue it
-	 * here too for those that completed before the flag was set.
-	 */
-	set_bit(NETFS_RREQ_OFFLOAD_COLLECTION, &rreq->flags);
-	smp_mb__after_atomic();
-	if (netfs_check_rreq_in_progress(rreq))
-		netfs_wake_collector(rreq);
-	return false;
-}
-
 /**
  * netfs_readahead - Helper to manage a read request
  * @ractl: The description of the readahead request
@@ -479,7 +454,6 @@ void netfs_readahead(struct readahead_control *ractl)
 	struct netfs_io_request *rreq;
 	struct netfs_inode *ictx = netfs_inode(ractl->mapping->host);
 	ssize_t added;
-	bool collected;
 	uoff_t start = readahead_pos(ractl);
 	size_t size = readahead_length(ractl);
 	int ret;
@@ -489,9 +463,7 @@ void netfs_readahead(struct readahead_control *ractl)
 	if (IS_ERR(rreq))
 		return;
 
-	/* The collection is offloaded only after the reads are issued, see
-	 * netfs_readahead_collect().
-	 */
+	__set_bit(NETFS_RREQ_OFFLOAD_COLLECTION, &rreq->flags);
 
 	ret = netfs_begin_cache_read(rreq, ictx);
 	if (ret == -ENOMEM || ret == -EINTR || ret == -ERESTARTSYS)
@@ -520,11 +492,7 @@ void netfs_readahead(struct readahead_control *ractl)
 	netfs_read_set_unlock_at(rreq);
 
 	netfs_read_to_pagecache(rreq);
-	collected = netfs_readahead_collect(rreq);
 	netfs_maybe_bulk_drop_ra_refs(rreq);
-	if (collected)
-		/* No work item ever ran: free the request here. */
-		return netfs_put_request_sync(rreq, netfs_rreq_trace_put_return);
 	return netfs_put_request(rreq, netfs_rreq_trace_put_return);
 
 cleanup_free:
