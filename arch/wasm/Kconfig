@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Linux as a WebAssembly module: the kernel is wasm32 code, user programs are
+# i386 Linux programs that run in an x86 CPU emulator (v86 in user mode) which
+# shares the linear memory with the kernel and walks the page tables of the
+# kernel like hardware.
+
+config WASM
+	def_bool y
+	select ARCH_32BIT_OFF_T
+	select ARCH_HAS_PTE_SPECIAL
+	select ARCH_HAS_STRNCPY_FROM_USER
+	select ARCH_HAS_STRNLEN_USER
+	select ARCH_HAS_SYSCALL_WRAPPER
+	select ARCH_NO_PREEMPT
+	select ARCH_WANT_IPC_PARSE_VERSION
+	select CLONE_BACKWARDS
+	select GENERIC_ATOMIC64
+	select GENERIC_CPU_DEVICES
+	select GENERIC_IRQ_SHOW
+	select HAVE_PAGE_SIZE_4KB
+	select HAVE_UID16
+	select LOCK_MM_AND_FIND_VMA
+	select MODULES_USE_ELF_REL
+	select NO_IOPORT_MAP
+	select OLD_SIGACTION
+	select OLD_SIGSUSPEND3
+	select THREAD_INFO_IN_TASK
+	select TRACE_IRQFLAGS_SUPPORT
+	select UACCESS_SOFT
+	select VMALLOC_FLAT
+
+config 32BIT
+	def_bool y
+
+config MMU
+	def_bool y
+
+config UACCESS_SOFT
+	bool
+
+config NO_IOMEM
+	def_bool y
+
+config NO_DMA
+	def_bool y
+
+config GENERIC_HWEIGHT
+	def_bool y
+
+config GENERIC_CSUM
+	def_bool y
+
+config GENERIC_BUG
+	def_bool n
+
+config GENERIC_CALIBRATE_DELAY
+	def_bool n
+
+config PGTABLE_LEVELS
+	int
+	default 2
+
+config HZ
+	int
+	default 100
+
+config NR_CPUS
+	int
+	default 1
+
+config ARCH_HAS_CACHE_LINE_SIZE
+	def_bool n
+
+config PAGE_OFFSET
+	hex
+	default 0x0
+
+config WASM_KERNEL_BASE
+	hex "Address of the kernel image in the linear memory"
+	default 0x01200000
+	help
+	  The CPU emulator has its static data at the start of the linear
+	  memory (v86: 17.2 MiB). The kernel image is linked above it. The
+	  physical memory of the kernel is the linear memory: physical
+	  address 0 is address 0, and everything below the end of the
+	  kernel image is reserved.
+
+config HVC_WASM
+	bool "Console of the host"
+	depends on TTY
+	select HVC_DRIVER
+	select HVC_IRQ
+	default y
+	help
+	  /dev/hvc0 writes to and reads from the host.

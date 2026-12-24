@@ -1,0 +1,60 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef _ASM_WASM_UACCESS_H
+#define _ASM_WASM_UACCESS_H
+
+/*
+ * User memory is not in the address space of the kernel. Every access walks
+ * the page tables of current->mm in software and faults the page in if the
+ * entry does not allow the access (mm/uaccess.c).
+ */
+
+#include <linux/string.h>
+#include <asm/processor.h>
+
+#define __access_ok(addr, size) \
+	((unsigned long)(addr) <= TASK_SIZE_MAX && (size) <= TASK_SIZE_MAX - (unsigned long)(addr))
+
+unsigned long raw_copy_from_user(void *to, const void __user *from, unsigned long n);
+unsigned long raw_copy_to_user(void __user *to, const void *from, unsigned long n);
+unsigned long __clear_user(void __user *to, unsigned long n);
+#define __clear_user __clear_user
+long strncpy_from_user(char *dst, const char __user *src, long count);
+long strnlen_user(const char __user *src, long n);
+
+/*
+ * The kernel address of one aligned object of user memory that is within a
+ * page, or NULL: for get_user() and put_user()
+ */
+void *wasm_user_ptr(unsigned long addr, bool write);
+
+
+#define __get_user_fn(sz, u, k)	wasm_get_user_fn(sz, u, k)
+#define __put_user_fn(sz, u, k)	wasm_put_user_fn(sz, u, k)
+
+static inline int wasm_get_user_fn(size_t size, const void __user *from, void *to)
+{
+	unsigned long addr = (unsigned long)from;
+
+	if (likely((addr & (size - 1)) == 0)) {
+		void *p = wasm_user_ptr(addr, false);
+
+		if (unlikely(!p))
+			return -EFAULT;
+		switch (size) {
+		case 1: *(u8 *)to = *(u8 *)p; return 0;
+		case 2: *(u16 *)to = *(u16 *)p; return 0;
+		case 4: *(u32 *)to = *(u32 *)p; return 0;
+		case 8: *(u64 *)to = *(u64 *)p; return 0;
+		}
+	}
+	return raw_copy_from_user(to, from, size) ? -EFAULT : 0;
+}
+
+static inline int wasm_put_user_fn(size_t size, void __user *to, void *from)
+{
+	return raw_copy_to_user(to, from, size) ? -EFAULT : 0;
+}
+
+#include <asm-generic/uaccess.h>
+
+#endif
