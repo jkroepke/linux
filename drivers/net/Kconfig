@@ -496,6 +496,14 @@ config MHI_NET
 
 endif # NET_CORE
 
+config WASM_NET
+	bool "Ethernet to the host of a WebAssembly kernel"
+	depends on WASM
+	help
+	  Frames go to the host and come from it in one call each, without
+	  a queue. The host ends the connections itself, so the driver
+	  leaves out checksums and hands over TCP segments of any size.
+
 config SUNGEM_PHY
 	tristate
 
