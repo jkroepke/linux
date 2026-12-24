@@ -56,7 +56,8 @@ docker build --build-context kernel=<this tree>/out/kernel --output type=local,d
 
 ## A new series
 
-1. `git switch -c tabernetes/7.5-x86 v7.5` and cherry-pick our commits:
+1. `git switch -c tabernetes/7.5-x86 v7.5` and cherry-pick our commits,
+   in a clone with history:
    `git cherry-pick --first-parent --no-merges v7.4..tabernetes/7.4-x86`.
 2. Check the function order (`kernel-order.md`) and renew it if needed.
 3. Push the branch, wait for its release, and update tabernetes.
