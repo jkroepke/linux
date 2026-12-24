@@ -15,5 +15,6 @@
 #define WASM_IRQ_9P	2
 #define WASM_IRQ_NET	3
 #define WASM_IRQ_BLK	4
+#define WASM_IRQ_POD	5
 
 #endif
