@@ -18,6 +18,11 @@ LD="${LD:-wasm-ld}"
 WASM_OPT="${WASM_OPT:-wasm-opt}"
 base=$(sed -n 's/^CONFIG_WASM_KERNEL_BASE=//p' include/config/auto.conf)
 
+snapshot=
+if grep -q '^CONFIG_WASM_SNAPSHOT=y' include/config/auto.conf; then
+	snapshot=--export=wasm_resume
+fi
+
 libs=
 for lib in ${KBUILD_VMLINUX_LIBS}; do
 	libs="${libs} ${lib}"
@@ -27,7 +32,7 @@ ${LD} -o vmlinux.wasm64 -mwasm64 \
 	--no-entry --no-gc-sections --no-merge-data-segments \
 	--import-memory --global-base=$((base)) -z stack-size=4096 \
 	--export=wasm_boot --export=wasm_boot_params --export=wasm_task_entry \
-	--export=wasm_irq_pending \
+	--export=wasm_irq_pending ${snapshot} \
 	--export=__heap_base --export-table \
 	-Map=vmlinux.wasm.map --error-limit=0 \
 	arch/wasm/kernel/sections-head.o \

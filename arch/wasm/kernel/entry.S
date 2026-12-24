@@ -13,6 +13,8 @@
 	.functype	wasm_switch (i64, i64) -> ()
 	.functype	wasm_switch_final (i64) -> ()
 	.functype	wasm_switch_dead () -> (i32)
+	.functype	wasm_resume_stack () -> (i64)
+	.functype	wasm_task_entry () -> ()
 
 	.section	.text.wasm_get_sp,"",@
 	.globl	wasm_get_sp
@@ -35,6 +37,22 @@ wasm_boot:
 	global.set	__stack_pointer
 	call	start_kernel
 	end_function
+
+#ifdef CONFIG_WASM_SNAPSHOT
+/*
+ * The entry of a kernel whose memory is a snapshot (snapshot.c), on a new
+ * stack of the engine for the task that took it. It does not return.
+ */
+	.section	.text.wasm_resume,"",@
+	.globl	wasm_resume
+	.type	wasm_resume,@function
+wasm_resume:
+	.functype	wasm_resume () -> ()
+	call	wasm_resume_stack
+	global.set	__stack_pointer
+	call	wasm_task_entry
+	end_function
+#endif
 
 /*
  * struct task_struct *__switch_to(struct task_struct *prev,

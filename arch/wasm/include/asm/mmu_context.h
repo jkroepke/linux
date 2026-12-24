@@ -24,6 +24,7 @@ static inline int init_new_context(struct task_struct *tsk, struct mm_struct *mm
 #define init_new_context init_new_context
 
 void wasm_mm_load(struct mm_struct *mm);
+void wasm_tlb_forget(void);
 
 #include <asm-generic/mm_hooks.h>
 #include <asm-generic/mmu_context.h>
