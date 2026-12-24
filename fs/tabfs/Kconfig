@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config TABFS_FS
+	bool "The file system of a pod on a WebAssembly kernel"
+	depends on WASM
+	help
+	  The root file system of a pod: the metadata of the image comes as
+	  an index that the host writes into the memory of the kernel, and
+	  directories become dentries and inodes when they are first used.
+	  From then on it is a file system in the dentry cache like ramfs.
+	  Only file data crosses to the host: the files of the image are
+	  read from the layers into the page cache, and dirty pages are
+	  written back to a store of the host, so that they can be reclaimed.
