@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * User mode. A task that runs a user program sits in wasm_user_loop(): it
- * gives its registers to the CPU emulator, lets it run user code for a
- * while and handles what made it stop: a system call, an exception or the
- * end of the slice.
+ * lets the CPU emulator run user code on its registers for a while and
+ * handles what made it stop: a system call, an exception or the end of the
+ * slice.
  */
 
 #include <linux/sched.h>
@@ -11,11 +11,13 @@
 #include <linux/sched/task_stack.h>
 #include <linux/ptrace.h>
 #include <linux/resume_user_mode.h>
+#include <linux/seccomp.h>
 #include <linux/signal.h>
 #include <linux/syscalls.h>
 #include <linux/uaccess.h>
+#include <asm/cpu.h>
 #include <asm/host.h>
-#include <asm/v86.h>
+#include <asm/mmu_context.h>
 #include <asm/syscall.h>
 #include <asm/traps.h>
 #include <asm/unistd.h>
@@ -27,219 +29,111 @@
 /* the host gets a turn of its event loop this often while user code runs */
 #define WASM_YIELD_NS		(5 * NSEC_PER_MSEC)
 
-/*
- * The task whose segments, TLS descriptors and FPU state are in the
- * emulator. Its eflags are there too, pt_regs has them only after
- * wasm_get_flags(). The other registers are copied at every stop.
- */
-static struct task_struct *cpu_owner;
+struct a64_info *wasm_cpu_info;
+unsigned long wasm_elf_hwcap, wasm_elf_hwcap2;
 
-/* set by the host when the JIT has modules to instantiate */
-unsigned long wasm_jit_pending;
-unsigned long wasm_elf_hwcap;
+/* ESR_ELx of arm64, for the signal frame: what a handler may look at */
+#define ESR_EC_IABT_LOW		(0x20UL << 26)
+#define ESR_EC_DABT_LOW		(0x24UL << 26)
+#define ESR_EC_PC_ALIGN		(0x22UL << 26)
+#define ESR_EC_BRK64		(0x3cUL << 26)
+#define ESR_IL			(1UL << 25)
+#define ESR_WNR			(1UL << 6)
+#define ESR_FSC_FAULT_L3	0x07
+#define ESR_FSC_PERM_L3		0x0f
 
-static const struct {
-	u16 cwd, swd, twd, fop;
-	u32 fip, fcs, foo, fos;
-	u32 mxcsr, mxcsr_mask;
-} fx_init __aligned(16) = { .cwd = 0x37f, .mxcsr = 0x1f80 };
-static u8 fx_init_image[512] __aligned(16);
-
-unsigned long wasm_get_flags(struct task_struct *task)
+static void force_fault(int sig, int code, unsigned long addr, unsigned long esr)
 {
-	struct pt_regs *regs = task_pt_regs(task);
-
-	if (cpu_owner == task && !task->thread.flags_dirty)
-		regs->flags = v86_get_eflags();
-	return regs->flags;
+	current->thread.fault_address = addr;
+	current->thread.fault_code = esr;
+	force_sig_fault(sig, code, (void __user *)addr);
 }
 
-void wasm_set_flags(struct task_struct *task, unsigned long flags)
+static void do_fault(struct pt_regs *regs)
 {
-	task_pt_regs(task)->flags = flags;
-	task->thread.flags_dirty = true;
-}
+	unsigned long addr = wasm_cpu_info->addr;
+	unsigned int access = wasm_cpu_info->access;
+	unsigned long esr;
+	int si_code, sig;
 
-void wasm_cpu_save_fpu(struct task_struct *task)
-{
-	if (cpu_owner == task) {
-		v86_user_fxsave(task->thread.fx);
-		task->thread.fx_valid = true;
-		wasm_get_flags(task);
-	}
-}
-
-/* The state of @task in the emulator is not wanted anymore */
-void wasm_cpu_drop(struct task_struct *task)
-{
-	if (cpu_owner == task) {
-		wasm_get_flags(task);
-		task->thread.flags_dirty = true;
-		cpu_owner = NULL;
-	}
-}
-
-/* The FPU state of @task was changed in task->thread.fx */
-void wasm_cpu_reload_fpu(struct task_struct *task)
-{
-	wasm_cpu_drop(task);
-}
-
-static u32 tls_base(struct task_struct *task, u16 sel)
-{
-	unsigned int idx = sel >> 3;
-	u64 d;
-
-	if ((sel & 4) || idx < GDT_ENTRY_TLS_MIN || idx > GDT_ENTRY_TLS_MAX)
-		return 0;
-	d = task->thread.tls_array[idx - GDT_ENTRY_TLS_MIN];
-	return (u32)(d >> 16 & 0xffffff) | (u32)(d >> 56) << 24;
-}
-
-static void load_segment(struct task_struct *task, int seg, u16 sel)
-{
-	v86_sreg[seg] = sel;
-	v86_seg_is_null[seg] = !(sel & ~3);
-	v86_seg_base[seg] = tls_base(task, sel);
-}
-
-/* set_thread_area() of @task: i386 loads the segments again on its way out */
-void wasm_cpu_set_tls(struct task_struct *task, int idx)
-{
-	struct pt_regs *regs = task_pt_regs(task);
-
-	if (cpu_owner != task)
+	sig = wasm_fault(addr, access, regs, &si_code);
+	if (likely(!sig))
 		return;
-	v86_gdt[idx] = task->thread.tls_array[idx - GDT_ENTRY_TLS_MIN];
-	load_segment(task, V86_FS, regs->fs);
-	load_segment(task, V86_GS, regs->gs);
-	v86_update_state_flags();
+
+	esr = (access == A64_EXEC ? ESR_EC_IABT_LOW : ESR_EC_DABT_LOW) | ESR_IL;
+	if (access == A64_WRITE)
+		esr |= ESR_WNR;
+	esr |= si_code == SEGV_ACCERR ? ESR_FSC_PERM_L3 : ESR_FSC_FAULT_L3;
+
+	if (show_unhandled_signals && unhandled_signal(current, sig) &&
+	    printk_ratelimit())
+		pr_info("%s[%d]: unhandled fault at %016lx, pc %016llx sp %016llx, access %u\n",
+			current->comm, task_pid_nr(current), addr, regs->pc,
+			regs->sp, access);
+	force_fault(sig, si_code, addr, esr);
 }
 
-static void cpu_load(struct task_struct *task, struct pt_regs *regs)
+static void do_undef(struct pt_regs *regs)
 {
-	u32 *r = v86_reg32;
-	bool segs = false;
-
-	if (unlikely(cpu_owner != task)) {
-		struct task_struct *old = cpu_owner;
-		int i;
-
-		if (old) {
-			v86_user_fxsave(old->thread.fx);
-			old->thread.fx_valid = true;
-			if (!old->thread.flags_dirty)
-				task_pt_regs(old)->flags = v86_get_eflags();
-		}
-		if (task->thread.fx_valid)
-			v86_user_fxrstor(task->thread.fx);
-		else
-			v86_user_fxrstor(fx_init_image);
-		for (i = 0; i < GDT_ENTRY_TLS_ENTRIES; i++)
-			v86_gdt[GDT_ENTRY_TLS_MIN + i] = task->thread.tls_array[i];
-		cpu_owner = task;
-		task->thread.flags_dirty = true;
-		segs = true;
-	}
-
-	r[V86_EAX] = regs->ax;
-	r[V86_ECX] = regs->cx;
-	r[V86_EDX] = regs->dx;
-	r[V86_EBX] = regs->bx;
-	r[V86_ESP] = regs->sp;
-	r[V86_EBP] = regs->bp;
-	r[V86_ESI] = regs->si;
-	r[V86_EDI] = regs->di;
-	v86_eip = regs->ip;
-
-	if (unlikely(task->thread.flags_dirty)) {
-		v86_user_set_eflags(regs->flags);
-		task->thread.flags_dirty = false;
-	}
-	if (unlikely(segs || regs->fs != v86_sreg[V86_FS] ||
-		     regs->gs != v86_sreg[V86_GS])) {
-		load_segment(task, V86_FS, regs->fs);
-		load_segment(task, V86_GS, regs->gs);
-		v86_update_state_flags();
-	}
+	if (show_unhandled_signals && unhandled_signal(current, SIGILL) &&
+	    printk_ratelimit())
+		pr_info("%s[%d]: undefined instruction %08x at pc %016llx\n",
+			current->comm, task_pid_nr(current),
+			wasm_cpu_info->insn, regs->pc);
+	force_fault(SIGILL, ILL_ILLOPC, regs->pc, 0);
 }
 
-static inline void cpu_save(struct pt_regs *regs)
+/* a tracer tells entry from exit by x7, as on arm64 */
+static void syscall_trace_exit(struct pt_regs *regs)
 {
-	const u32 *r = v86_reg32;
+	if (test_thread_flag(TIF_SYSCALL_TRACE)) {
+		u64 x7 = regs->regs[7];
 
-	regs->ax = r[V86_EAX];
-	regs->cx = r[V86_ECX];
-	regs->dx = r[V86_EDX];
-	regs->bx = r[V86_EBX];
-	regs->sp = r[V86_ESP];
-	regs->bp = r[V86_EBP];
-	regs->si = r[V86_ESI];
-	regs->di = r[V86_EDI];
-	regs->ip = v86_eip;
-	regs->fs = v86_sreg[V86_FS];
-	regs->gs = v86_sreg[V86_GS];
-}
-
-static void force_sig_trap(struct pt_regs *regs, int sig, int code, int vector,
-			   unsigned long error)
-{
-	current->thread.trap_nr = vector;
-	current->thread.error_code = error;
-	if (code)
-		force_sig_fault(sig, code, (void __user *)regs->ip);
-	else
-		force_sig(sig);
-}
-
-static void do_exception(struct pt_regs *regs, int vector)
-{
-	unsigned long error = v86_error_code;
-
-	switch (vector) {
-	case 14:
-		do_page_fault(regs, error, v86_cr2);
-		break;
-	case 0:
-		force_sig_trap(regs, SIGFPE, FPE_INTDIV, vector, error);
-		break;
-	case 1:
-		force_sig_trap(regs, SIGTRAP, TRAP_BRKPT, vector, error);
-		break;
-	case 3:
-		current->thread.trap_nr = vector;
-		current->thread.error_code = error;
-		force_sig_fault(SIGTRAP, TRAP_BRKPT, NULL);
-		break;
-	case 4:
-	case 5:
-		force_sig_trap(regs, SIGSEGV, 0, vector, error);
-		break;
-	case 6:
-		force_sig_trap(regs, SIGILL, ILL_ILLOPN, vector, error);
-		break;
-	case 16:
-	case 19:
-		force_sig_trap(regs, SIGFPE, FPE_FLTINV, vector, error);
-		break;
-	case 17:
-		force_sig_trap(regs, SIGBUS, BUS_ADRALN, vector, error);
-		break;
-	default:
-		/* #GP and whatever else: no address, like x86 */
-		force_sig_trap(regs, SIGSEGV, 0, vector, error);
-		break;
+		regs->regs[7] = 1;
+		ptrace_report_syscall_exit(regs, 0);
+		regs->regs[7] = x7;
 	}
 }
 
 static void do_syscall(struct pt_regs *regs)
 {
-	unsigned long nr = regs->ax;
+	unsigned long nr = (u32)regs->regs[8];
+	unsigned long flags = read_thread_flags();
 
-	regs->orig_ax = nr;
-	regs->ax = -ENOSYS;
+	regs->orig_x0 = regs->regs[0];
+	regs->syscallno = nr;
+
+	if (unlikely(flags & _TIF_SYSCALL_WORK)) {
+		/* a tracer sees -ENOSYS and may change the call or skip it */
+		regs->regs[0] = -ENOSYS;
+		if (flags & _TIF_SYSCALL_TRACE) {
+			u64 x7 = regs->regs[7];
+			bool ok;
+
+			regs->regs[7] = 0;
+			ok = ptrace_report_syscall_permit_entry(regs);
+			regs->regs[7] = x7;
+			if (!ok) {
+				forget_syscall(regs);
+				goto trace_exit;
+			}
+		}
+		if (!seccomp_permit_syscall())
+			goto trace_exit;
+		nr = regs->syscallno;
+		if (nr == NO_SYSCALL)
+			goto trace_exit;
+	}
+
 	if (likely(nr < NR_syscalls))
-		regs->ax = sys_call_table[nr](regs);
+		regs->regs[0] = sys_call_table[nr](regs);
+	else
+		regs->regs[0] = -ENOSYS;
+
+	if (likely(!(flags & _TIF_SYSCALL_WORK)))
+		return;
+trace_exit:
+	syscall_trace_exit(regs);
 }
 
 /* The clock, the interrupts and the host: at the end of a slice */
@@ -266,7 +160,8 @@ static void slice_end(void)
 void wasm_user_loop(void)
 {
 	struct pt_regs *regs = current_pt_regs();
-	u32 slice_start = v86_icount;
+	struct a64_info *info = wasm_cpu_info;
+	u64 slice_start = info->icount;
 	u32 used = WASM_SLICE;
 
 	local_irq_enable();
@@ -276,7 +171,7 @@ void wasm_user_loop(void)
 
 		if (used >= WASM_SLICE) {
 			slice_end();
-			slice_start = v86_icount;
+			slice_start = info->icount;
 			used = 0;
 		}
 
@@ -284,7 +179,7 @@ void wasm_user_loop(void)
 			if (flags & _TIF_NEED_RESCHED) {
 				schedule();
 				/* others ran: the slice starts again */
-				slice_start = v86_icount;
+				slice_start = info->icount;
 				used = 0;
 			}
 			if (flags & (_TIF_SIGPENDING | _TIF_NOTIFY_SIGNAL))
@@ -292,33 +187,41 @@ void wasm_user_loop(void)
 			if (flags & _TIF_NOTIFY_RESUME)
 				resume_user_mode_work(regs);
 		}
+		/* user code is not in a system call */
+		regs->syscallno = NO_SYSCALL;
 
-		cpu_load(current, regs);
-		ev = v86_user_run(WASM_SLICE - used);
-		cpu_save(regs);
-		if (unlikely(wasm_jit_pending)) {
-			wasm_jit_pending = 0;
-			wasm_host_jit();
-		}
-		used += v86_icount - slice_start + WASM_ENTRY_COST;
-		slice_start = v86_icount;
+		wasm_mm_load(current->mm);
+		ev = a64_run(WASM_PTR(regs), WASM_SLICE - used,
+			     unlikely(flags & _TIF_SINGLESTEP) ? A64_RUN_STEP : 0);
+		used += (u32)(info->icount - slice_start) + WASM_ENTRY_COST;
+		slice_start = info->icount;
 
-		switch (ev & 0xff) {
-		case V86_EVENT_INT80:
+		switch (ev) {
+		case A64_EV_SYSCALL:
 			do_syscall(regs);
 			break;
-		case V86_EVENT_EXCEPTION:
-			regs->orig_ax = -1;
-			do_exception(regs, ev >> 8);
+		case A64_EV_FAULT:
+			do_fault(regs);
 			break;
-		case V86_EVENT_SYSENTER:
-			/* no vdso, so no program has a reason to use it */
-			regs->orig_ax = -1;
-			regs->ip -= 2;
-			force_sig_trap(regs, SIGILL, ILL_ILLOPC, 6, 0);
+		case A64_EV_UNDEF:
+			do_undef(regs);
+			break;
+		case A64_EV_BRK:
+			force_fault(SIGTRAP, TRAP_BRKPT, regs->pc,
+				    ESR_EC_BRK64 | ESR_IL |
+				    ((info->insn >> 5) & 0xffff));
+			break;
+		case A64_EV_ALIGN:
+			force_fault(SIGBUS, BUS_ADRALN, info->addr,
+				    ESR_EC_PC_ALIGN | ESR_IL);
+			break;
+		case A64_EV_STEP:
+			if (flags & _TIF_SINGLESTEP)
+				force_sig_fault(SIGTRAP, TRAP_TRACE,
+						(void __user *)regs->pc);
 			break;
 		default:
-			regs->orig_ax = -1;
+			/* the budget is used up, or the host wants a look */
 			used = WASM_SLICE;
 			break;
 		}
@@ -327,5 +230,15 @@ void wasm_user_loop(void)
 
 void __init wasm_cpu_init(void)
 {
-	memcpy(fx_init_image, &fx_init, sizeof(fx_init));
+	int abi = a64_init();
+
+	if (abi != A64_ABI)
+		panic("the CPU emulator has ABI %d, the kernel %d", abi, A64_ABI);
+	wasm_cpu_info = (struct a64_info *)(unsigned long)a64_info();
+	/*
+	 * HWCAP_CPUID promises that the kernel emulates reads of the ID
+	 * registers; it does not.
+	 */
+	wasm_elf_hwcap = wasm_cpu_info->hwcap & ~(unsigned long)HWCAP_CPUID;
+	wasm_elf_hwcap2 = wasm_cpu_info->hwcap2;
 }

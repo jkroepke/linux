@@ -18,6 +18,8 @@
 #include <asm/pgtable.h>
 #include <asm/traps.h>
 #include <asm/elf.h>
+#include <asm/cpu.h>
+#include <asm/hwcap.h>
 
 /* set by wasm-ld: the end of the image with its bss and its first stack */
 extern char __heap_base[];
@@ -29,22 +31,21 @@ static unsigned long boot_initrd_start, boot_initrd_size;
  * The host calls this export before wasm_boot(). @ram is the size of the
  * linear memory that the kernel may use (from address 0; what is below the
  * kernel image belongs to the CPU emulator). The command line and the
- * initramfs are in that memory.
+ * initramfs are in that memory. The arguments are i64 in wasm: the host
+ * passes BigInts.
  */
 __visible void wasm_boot_params(unsigned long ram, const char *cmdline,
-				unsigned long initrd, unsigned long initrd_size,
-				unsigned long hwcap)
+				unsigned long initrd, unsigned long initrd_size)
 {
 	boot_ram_size = ram & PAGE_MASK;
 	boot_initrd_start = initrd;
 	boot_initrd_size = initrd_size;
-	wasm_elf_hwcap = hwcap;
 	strscpy(boot_command_line, cmdline, COMMAND_LINE_SIZE);
 }
 
 static void wasm_early_write(struct console *con, const char *s, unsigned int n)
 {
-	wasm_host_write(1, s, n);
+	wasm_host_write(1, WASM_PTR(s), n);
 }
 
 static struct console wasm_early_console = {
@@ -95,17 +96,48 @@ void __init setup_arch(char **cmdline_p)
 	wasm_cpu_init();
 
 	/* else the first getrandom() collects timer jitter for seconds */
-	wasm_host_random(seed, sizeof(seed));
+	wasm_host_random(WASM_PTR(seed), sizeof(seed));
 	add_bootloader_randomness(seed, sizeof(seed));
 	memzero_explicit(seed, sizeof(seed));
 }
 
+/* the names of the bits of AT_HWCAP and AT_HWCAP2, as arch/arm64 has them */
+static const char *const hwcap_str[64] = {
+	"fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32",
+	"atomics", "fphp", "asimdhp", "cpuid", "asimdrdm", "jscvt", "fcma",
+	"lrcpc", "dcpop", "sha3", "sm3", "sm4", "asimddp", "sha512", "sve",
+	"asimdfhm", "dit", "uscat", "ilrcpc", "flagm", "ssbs", "sb", "paca",
+	"pacg",
+};
+
+static const char *const hwcap2_str[64] = {
+	"dcpodp", "sve2", "sveaes", "svepmull", "svebitperm", "svesha3",
+	"svesm4", "flagm2", "frint", "svei8mm", "svef32mm", "svef64mm",
+	"svebf16", "i8mm", "bf16", "dgh", "rng", "bti", "mte", "ecv", "afp",
+	"rpres",
+};
+
+/* like arm64, which programs parse (the features, the implementer) */
 static int show_cpuinfo(struct seq_file *m, void *v)
 {
+	int i;
+
 	seq_puts(m, "processor\t: 0\n");
-	seq_puts(m, "vendor_id\t: wasm\n");
-	seq_puts(m, "model name\t: v86 user mode (i686)\n");
-	seq_printf(m, "hwcap\t\t: %08lx\n\n", wasm_elf_hwcap);
+	seq_puts(m, "BogoMIPS\t: 2000.00\n");
+	seq_puts(m, "Features\t:");
+	for (i = 0; i < 64; i++)
+		if ((wasm_elf_hwcap >> i & 1) && hwcap_str[i])
+			seq_printf(m, " %s", hwcap_str[i]);
+	for (i = 0; i < 64; i++)
+		if ((wasm_elf_hwcap2 >> i & 1) && hwcap2_str[i])
+			seq_printf(m, " %s", hwcap2_str[i]);
+	seq_puts(m, "\n");
+	/* no implementer of Arm: an emulator in WebAssembly */
+	seq_puts(m, "CPU implementer\t: 0x00\n");
+	seq_puts(m, "CPU architecture: 8\n");
+	seq_puts(m, "CPU variant\t: 0x0\n");
+	seq_puts(m, "CPU part\t: 0x000\n");
+	seq_puts(m, "CPU revision\t: 0\n\n");
 	return 0;
 }
 

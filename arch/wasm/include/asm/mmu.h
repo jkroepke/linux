@@ -2,6 +2,11 @@
 #ifndef _ASM_WASM_MMU_H
 #define _ASM_WASM_MMU_H
 
-typedef struct { } mm_context_t;
+typedef struct {
+	/* generation << 16 | ASID of the CPU emulator; 0: none yet (mm/tlb.c) */
+	unsigned long	id;
+	/* the page with the return of signal handlers (kernel/signal.c) */
+	unsigned long	sigpage;
+} mm_context_t;
 
 #endif

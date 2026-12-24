@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0
-syscall-y += syscall_table_32.h
+syscall-y += syscall_table_64.h
 
 generic-y += extable.h
 generic-y += kvm_para.h
@@ -11,6 +11,5 @@ generic-y += spinlock_types.h
 generic-y += asm-offsets.h
 generic-y += text-patching.h
 generic-y += vmlinux.lds.h
-generic-y += cmpxchg.h
 generic-y += syscalls.h
-generic-y += tlb.h
+generic-y += user.h

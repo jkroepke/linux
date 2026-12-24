@@ -11,8 +11,7 @@
 #include <linux/sched.h>
 #include <linux/uaccess.h>
 #include <linux/export.h>
-#include <asm/cacheflush.h>
-#include <asm/fault.h>
+#include <asm/traps.h>
 #include <asm/pgtable.h>
 
 /*
@@ -21,8 +20,7 @@
  */
 static void *user_page(unsigned long addr, bool write)
 {
-	const unsigned long need = _PAGE_PRESENT | _PAGE_USER |
-				   (write ? _PAGE_RW : 0);
+	const unsigned long need = _PAGE_PRESENT | (write ? _PAGE_WRITE : 0);
 	const unsigned long set = _PAGE_ACCESSED | (write ? _PAGE_DIRTY : 0);
 	struct mm_struct *mm = current->mm;
 	int si_code;
@@ -31,24 +29,27 @@ static void *user_page(unsigned long addr, bool write)
 		return NULL;
 
 	for (;;) {
-		unsigned long pde = pgd_val(mm->pgd[addr >> PGDIR_SHIFT]);
+		unsigned long e, *table = (unsigned long *)mm->pgd;
+		int shift;
 
-		if (likely(pde & _PAGE_PRESENT)) {
-			pte_t *ptep = (pte_t *)__va(pde & PAGE_MASK) +
-				      ((addr >> PAGE_SHIFT) & (PTRS_PER_PTE - 1));
-			unsigned long pte = pte_val(*ptep);
+		for (shift = PGDIR_SHIFT; ; shift -= 9) {
+			unsigned long *ep = table + ((addr >> shift) & 511);
 
-			if (likely((pte & need) == need)) {
-				if (unlikely((pte & set) != set))
-					set_pte(ptep, __pte(pte | set));
-				if (write)
-					wasm_code_range(pte & PAGE_MASK, PAGE_SIZE);
-				return __va((pte & PAGE_MASK) | (addr & ~PAGE_MASK));
+			e = *ep;
+			if (shift == PAGE_SHIFT) {
+				if (unlikely((e & need) != need))
+					break;
+				if (unlikely((e & set) != set))
+					*ep = e | set;
+				return __va((e & _PAGE_ADDR) | (addr & ~PAGE_MASK));
 			}
+			if (unlikely(!(e & _PAGE_PRESENT)))
+				break;
+			table = __va(e & _PAGE_ADDR);
 		}
 		if (pagefault_disabled())
 			return NULL;
-		if (wasm_fault(addr, write, NULL, &si_code))
+		if (wasm_fault(addr, write ? A64_WRITE : A64_READ, NULL, &si_code))
 			return NULL;
 	}
 }

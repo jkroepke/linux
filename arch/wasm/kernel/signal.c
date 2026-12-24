@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Signal frames of i386, so that the libc of an i386 program and its
- * unwinder find what they expect. After arch/x86/kernel/signal_32.c,
- * signal.c and fpu/regset.c.
+ * Signal frames of arm64, so that the libc of an arm64 program and its
+ * unwinder find what they expect: struct rt_sigframe with the FPSIMD
+ * record, and a frame record above it. After arch/arm64/kernel/signal.c.
+ *
+ * arm64 has no sa_restorer that every libc sets: a handler returns to
+ * __kernel_rt_sigreturn of the vdso. There is no vdso here, so every
+ * process gets one page with those two instructions.
  */
 
 #include <linux/sched.h>
@@ -12,497 +16,308 @@
 #include <linux/uaccess.h>
 #include <linux/resume_user_mode.h>
 #include <linux/ptrace.h>
+#include <linux/binfmts.h>
+#include <linux/mm.h>
+#include <linux/elf.h>
 #include <asm/host.h>
 #include <asm/syscall.h>
 #include <asm/traps.h>
 #include <asm/ucontext.h>
 #include <asm/unistd.h>
-
-#define X86_EFLAGS_CF	0x00000001
-#define X86_EFLAGS_PF	0x00000004
-#define X86_EFLAGS_AF	0x00000010
-#define X86_EFLAGS_ZF	0x00000040
-#define X86_EFLAGS_SF	0x00000080
-#define X86_EFLAGS_TF	0x00000100
-#define X86_EFLAGS_DF	0x00000400
-#define X86_EFLAGS_OF	0x00000800
-#define X86_EFLAGS_RF	0x00010000
-#define X86_EFLAGS_AC	0x00040000
-
-#define FIX_EFLAGS	(X86_EFLAGS_AC | X86_EFLAGS_OF | X86_EFLAGS_DF | \
-			 X86_EFLAGS_TF | X86_EFLAGS_SF | X86_EFLAGS_ZF | \
-			 X86_EFLAGS_AF | X86_EFLAGS_PF | X86_EFLAGS_CF | \
-			 X86_EFLAGS_RF)
-
-struct sigframe {
-	u32 pretcode;
-	int sig;
-	struct sigcontext sc;
-	struct _fpstate fpstate_unused;
-	unsigned int extramask[1];
-	char retcode[8];
-	/* fp state follows here */
-};
+#include <asm/elf.h>
 
 struct rt_sigframe {
-	u32 pretcode;
-	int sig;
-	u32 pinfo;
-	u32 puc;
 	struct siginfo info;
 	struct ucontext uc;
-	char retcode[8];
-	/* fp state follows here */
 };
 
-/* The FXSAVE image as the kernel keeps it */
-struct fxregs {
-	u16 cwd, swd, twd, fop;
-	u32 fip, fcs, foo, fos;
-	u32 mxcsr, mxcsr_mask;
-	u32 st_space[32];
-	u32 xmm_space[64];
-	u32 padding[12 + 12];
+struct frame_record {
+	u64 fp;
+	u64 lr;
 };
 
-/* The FSAVE image: what the first 112 bytes of struct _fpstate hold */
-struct fregs {
-	u32 cwd, swd, twd, fip, fcs, foo, fos;
-	u8 st_space[80];
-	u32 status;
+/* the records in uc_mcontext.__reserved, in this order */
+struct sigframe_records {
+	struct fpsimd_context fpsimd;
+	struct esr_context esr;
+	struct _aarch64_ctx end;
 };
-
-#define FPREG_ADDR(f, n)	((struct _fpxreg *)((void *)(f)->st_space + (n) * 16))
 
 int show_unhandled_signals = 1;
 
-static u32 twd_fxsr_to_i387(const struct fxregs *fxsave)
+/*
+ * The page with the return of signal handlers
+ */
+static struct page *sigpage;
+
+static const u32 sigreturn_code[] = {
+	0xd2801168,	/* mov x8, #__NR_rt_sigreturn (139) */
+	0xd4000001,	/* svc #0 */
+};
+
+static const struct vm_special_mapping sigpage_mapping = {
+	.name = "[sigpage]",
+	.pages = &sigpage,
+};
+
+static int __init sigpage_init(void)
 {
-	u32 tos = (fxsave->swd >> 11) & 7;
-	u32 twd = fxsave->twd;
-	u32 ret = 0xffff0000u;
-	u32 tag;
-	int i;
+	BUILD_BUG_ON(__NR_rt_sigreturn != 139);
+	BUILD_BUG_ON(sizeof(struct rt_sigframe) + sizeof(struct frame_record) >
+		     WASM_MINSIGSTKSZ);
+	sigpage = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!sigpage)
+		return -ENOMEM;
+	memcpy(page_address(sigpage), sigreturn_code, sizeof(sigreturn_code));
+	return 0;
+}
+arch_initcall(sigpage_init);
 
-	for (i = 0; i < 8; i++, twd >>= 1) {
-		if (twd & 1) {
-			const struct _fpxreg *st = FPREG_ADDR(fxsave, (i - tos) & 7);
+int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
+{
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *vma;
+	unsigned long addr;
+	int ret = 0;
 
-			switch (st->exponent & 0x7fff) {
-			case 0x7fff:
-				tag = 2;
-				break;
-			case 0x0000:
-				if (!st->significand[0] && !st->significand[1] &&
-				    !st->significand[2] && !st->significand[3])
-					tag = 1;
-				else
-					tag = 2;
-				break;
-			default:
-				tag = (st->significand[3] & 0x8000) ? 0 : 2;
-				break;
-			}
-		} else {
-			tag = 3;
-		}
-		ret |= tag << (2 * i);
+	if (mmap_write_lock_killable(mm))
+		return -EINTR;
+	addr = get_unmapped_area(NULL, 0, PAGE_SIZE, 0, 0);
+	if (IS_ERR_VALUE(addr)) {
+		ret = addr;
+		goto out;
 	}
+	vma = _install_special_mapping(mm, addr, PAGE_SIZE,
+				       VM_READ | VM_EXEC | VM_MAYREAD |
+				       VM_MAYWRITE | VM_MAYEXEC,
+				       &sigpage_mapping);
+	if (IS_ERR(vma))
+		ret = PTR_ERR(vma);
+	else
+		mm->context.sigpage = addr;
+out:
+	mmap_write_unlock(mm);
 	return ret;
 }
 
-static u16 twd_i387_to_fxsr(u16 twd)
+static void fpsimd_to_user(struct fpsimd_context *ctx, const struct pt_regs *regs)
 {
-	unsigned int tmp = ~twd;
-
-	tmp = (tmp | (tmp >> 1)) & 0x5555;
-	tmp = (tmp | (tmp >> 1)) & 0x3333;
-	tmp = (tmp | (tmp >> 2)) & 0x0f0f;
-	tmp = (tmp | (tmp >> 4)) & 0x00ff;
-	return tmp;
+	ctx->head.magic = FPSIMD_MAGIC;
+	ctx->head.size = sizeof(*ctx);
+	ctx->fpsr = regs->cpu.fpsr;
+	ctx->fpcr = regs->cpu.fpcr;
+	memcpy(ctx->vregs, regs->cpu.v, sizeof(ctx->vregs));
 }
 
-static int save_fpstate(void __user *buf)
+static int restore_sigframe(struct pt_regs *regs, struct rt_sigframe __user *sf)
 {
-	struct fxregs *fx = (struct fxregs *)current->thread.fx;
-	struct fregs env;
-	int i;
-
-	wasm_cpu_save_fpu(current);
-	if (!current->thread.fx_valid) {
-		memset(fx, 0, sizeof(*fx));
-		fx->cwd = 0x37f;
-		fx->mxcsr = 0x1f80;
-		current->thread.fx_valid = true;
-	}
-
-	env.cwd = fx->cwd | 0xffff0000u;
-	env.swd = fx->swd | 0xffff0000u;
-	env.twd = twd_fxsr_to_i387(fx);
-	env.fip = fx->fip;
-	env.fcs = (u16)fx->fcs | ((u32)fx->fop << 16);
-	env.foo = fx->foo;
-	env.fos = fx->fos;
-	for (i = 0; i < 8; i++)
-		memcpy(env.st_space + i * 10, FPREG_ADDR(fx, i), 10);
-	/* status and magic: FXSR data follows */
-	env.status = fx->swd | X86_FXSR_MAGIC << 16;
-
-	if (copy_to_user(buf, &env, sizeof(env)) ||
-	    copy_to_user(buf + sizeof(env), fx, sizeof(*fx)))
-		return -EFAULT;
-	return 0;
-}
-
-static int restore_fpstate(void __user *buf)
-{
-	struct fxregs *fx = (struct fxregs *)current->thread.fx;
-	struct fxregs new;
-	struct fregs env;
-	int i;
-
-	if (!buf) {
-		/* no FPU state in the frame: start again */
-		current->thread.fx_valid = false;
-		wasm_cpu_reload_fpu(current);
-		return 0;
-	}
-	if (copy_from_user(&env, buf, sizeof(env)) ||
-	    copy_from_user(&new, buf + sizeof(env), sizeof(new)))
-		return -EFAULT;
-
-	new.mxcsr &= 0xffbf;
-	new.cwd = env.cwd;
-	new.swd = env.swd;
-	new.twd = twd_i387_to_fxsr(env.twd);
-	new.fop = (u16)(env.fcs >> 16);
-	new.fip = env.fip;
-	new.fcs = env.fcs & 0xffff;
-	new.foo = env.foo;
-	new.fos = env.fos;
-	for (i = 0; i < 8; i++)
-		memcpy(FPREG_ADDR(&new, i), env.st_space + i * 10, 10);
-
-	/* the state in the emulator is the one of the handler: not wanted */
-	wasm_cpu_reload_fpu(current);
-	*fx = new;
-	current->thread.fx_valid = true;
-	return 0;
-}
-
-static u16 fixup_rpl(u16 sel)
-{
-	return sel <= 3 ? sel : sel | 3;
-}
-
-static bool restore_sigcontext(struct pt_regs *regs, struct sigcontext __user *usc)
-{
-	struct sigcontext sc;
-
-	/* Always make any pending restarted system calls return -EINTR */
-	current->restart_block.fn = do_no_restart_syscall;
-
-	if (copy_from_user(&sc, usc, sizeof(sc)))
-		return false;
-
-	regs->bx = sc.bx;
-	regs->cx = sc.cx;
-	regs->dx = sc.dx;
-	regs->si = sc.si;
-	regs->di = sc.di;
-	regs->bp = sc.bp;
-	regs->ax = sc.ax;
-	regs->sp = sc.sp;
-	regs->ip = sc.ip;
-	regs->cs = __USER_CS;
-	regs->ss = __USER_DS;
-	wasm_set_flags(current, (wasm_get_flags(current) & ~FIX_EFLAGS) |
-				(sc.flags & FIX_EFLAGS));
-	/* disable syscall checks */
-	regs->orig_ax = -1;
-
-	regs->gs = fixup_rpl(sc.gs);
-	regs->fs = fixup_rpl(sc.fs);
-	regs->es = __USER_DS;
-	regs->ds = __USER_DS;
-
-	return restore_fpstate((void __user *)(unsigned long)sc.fpstate) == 0;
-}
-
-static void signal_fault(struct pt_regs *regs, void __user *frame, const char *where)
-{
-	if (show_unhandled_signals && printk_ratelimit())
-		pr_info("%s[%d] bad frame in %s frame:%p ip:%lx sp:%lx\n",
-			current->comm, task_pid_nr(current), where, frame,
-			regs->ip, regs->sp);
-	force_sig(SIGSEGV);
-}
-
-SYSCALL_DEFINE0(sigreturn)
-{
-	struct pt_regs *regs = current_pt_regs();
-	struct sigframe __user *frame = (struct sigframe __user *)(regs->sp - 8);
+	struct sigcontext __user *sc = &sf->uc.uc_mcontext;
+	char __user *base = (char __user *)sc->__reserved;
+	struct fpsimd_context fpsimd;
+	bool have_fpsimd = false;
+	size_t offset = 0;
 	sigset_t set;
+	int err;
 
-	if (get_user(set.sig[0], &frame->sc.oldmask) ||
-	    get_user(set.sig[1], &frame->extramask[0]))
-		goto badframe;
+	err = __copy_from_user(&set, &sf->uc.uc_sigmask, sizeof(set));
+	if (err)
+		return -EFAULT;
 	set_current_blocked(&set);
 
-	if (!restore_sigcontext(regs, &frame->sc))
-		goto badframe;
-	return regs->ax;
+	if (__copy_from_user(regs->regs, sc->regs, sizeof(regs->regs)) ||
+	    __get_user(regs->sp, &sc->sp) ||
+	    __get_user(regs->pc, &sc->pc) ||
+	    __get_user(regs->pstate, &sc->pstate))
+		return -EFAULT;
+	regs->pstate &= PSR_USER_MASK;
 
-badframe:
-	signal_fault(regs, frame, "sigreturn");
+	/* the system call of the interrupted code is not restarted */
+	forget_syscall(regs);
+
+	for (;;) {
+		struct _aarch64_ctx head;
+
+		if (offset + sizeof(head) > sizeof(sc->__reserved))
+			return -EINVAL;
+		if (__copy_from_user(&head, base + offset, sizeof(head)))
+			return -EFAULT;
+		if (!head.magic)
+			break;
+		if (head.size < sizeof(head) || (head.size & 15) ||
+		    head.size > sizeof(sc->__reserved) - offset)
+			return -EINVAL;
+		if (head.magic == FPSIMD_MAGIC) {
+			if (have_fpsimd || head.size != sizeof(fpsimd))
+				return -EINVAL;
+			if (__copy_from_user(&fpsimd, base + offset, sizeof(fpsimd)))
+				return -EFAULT;
+			have_fpsimd = true;
+		}
+		/* other records (ESR, ...) carry nothing to restore */
+		offset += head.size;
+	}
+	if (!have_fpsimd)
+		return -EINVAL;
+
+	regs->cpu.fpsr = fpsimd.fpsr;
+	regs->cpu.fpcr = fpsimd.fpcr;
+	memcpy(regs->cpu.v, fpsimd.vregs, sizeof(regs->cpu.v));
 	return 0;
 }
 
 SYSCALL_DEFINE0(rt_sigreturn)
 {
 	struct pt_regs *regs = current_pt_regs();
-	struct rt_sigframe __user *frame = (struct rt_sigframe __user *)(regs->sp - 4);
-	sigset_t set;
+	struct rt_sigframe __user *frame;
 
-	if (copy_from_user(&set, &frame->uc.uc_sigmask, sizeof(set)))
+	/* Always make any pending restarted system calls return -EINTR */
+	current->restart_block.fn = do_no_restart_syscall;
+
+	if (regs->sp & 15)
 		goto badframe;
-	set_current_blocked(&set);
-
-	if (!restore_sigcontext(regs, &frame->uc.uc_mcontext))
+	frame = (struct rt_sigframe __user *)regs->sp;
+	if (!access_ok(frame, sizeof(*frame)))
+		goto badframe;
+	if (restore_sigframe(regs, frame))
 		goto badframe;
 	if (restore_altstack(&frame->uc.uc_stack))
 		goto badframe;
-	return regs->ax;
+	return regs->regs[0];
 
 badframe:
-	signal_fault(regs, frame, "rt_sigreturn");
+	if (show_unhandled_signals && printk_ratelimit())
+		pr_info("%s[%d]: bad frame in rt_sigreturn: pc=%016llx sp=%016llx\n",
+			current->comm, task_pid_nr(current), regs->pc, regs->sp);
+	force_sig(SIGSEGV);
 	return 0;
 }
 
-static int setup_sigcontext(struct sigcontext __user *usc, void __user *fpstate,
-			    struct pt_regs *regs, unsigned long mask)
+static int setup_rt_frame(struct ksignal *ksig, sigset_t *set, struct pt_regs *regs)
 {
-	struct sigcontext sc = {
-		.gs = regs->gs, .fs = regs->fs, .es = regs->es, .ds = regs->ds,
-		.di = regs->di, .si = regs->si, .bp = regs->bp, .sp = regs->sp,
-		.bx = regs->bx, .dx = regs->dx, .cx = regs->cx, .ax = regs->ax,
-		.trapno = current->thread.trap_nr,
-		.err = current->thread.error_code,
-		.ip = regs->ip, .cs = regs->cs,
-		.flags = wasm_get_flags(current),
-		.sp_at_signal = regs->sp, .ss = regs->ss,
-		.fpstate = (unsigned long)fpstate,
-		.oldmask = mask,
-		.cr2 = current->thread.cr2,
-	};
-
-	return copy_to_user(usc, &sc, sizeof(sc)) ? -EFAULT : 0;
-}
-
-#define FRAME_ALIGNMENT	16UL
-
-static void __user *get_sigframe(struct ksignal *ksig, struct pt_regs *regs,
-				 size_t frame_size, void __user **fpstate)
-{
-	unsigned long sp = regs->sp;
-	bool nested_altstack = on_sig_stack(sp);
-	bool entering_altstack = false;
-
-	if (ksig->ka.sa.sa_flags & SA_ONSTACK) {
-		if (sas_ss_flags(sp) == 0) {
-			sp = current->sas_ss_sp + current->sas_ss_size;
-			entering_altstack = true;
-		}
-	}
-
-	/* the FXSAVE image, 64-byte aligned, below the FSAVE image */
-	sp = round_down(sp - sizeof(struct fxregs), 64) - sizeof(struct fregs);
-	*fpstate = (void __user *)sp;
-
-	sp -= frame_size;
-	/* so that on function entry ((sp + 4) & 15) == 0 */
-	sp = ((sp + 4) & -FRAME_ALIGNMENT) - 4;
-
-	if (unlikely((nested_altstack || entering_altstack) && !__on_sig_stack(sp)))
-		return (void __user *)-1L;
-
-	if (save_fpstate(*fpstate))
-		return (void __user *)-1L;
-	return (void __user *)sp;
-}
-
-static void enter_handler(struct ksignal *ksig, struct pt_regs *regs, void __user *frame)
-{
-	regs->sp = (unsigned long)frame;
-	regs->ip = (unsigned long)ksig->ka.sa.sa_handler;
-	regs->ds = __USER_DS;
-	regs->es = __USER_DS;
-	regs->cs = __USER_CS;
-	regs->ss = __USER_DS;
-}
-
-static int setup_frame(struct ksignal *ksig, struct pt_regs *regs)
-{
-	sigset_t *set = sigmask_to_save();
-	struct sigframe __user *frame;
-	void __user *restorer;
-	void __user *fp = NULL;
-	static const struct {
-		u16 poplmovl;
-		u32 val;
-		u16 int80;
-	} __packed code = {
-		0xb858,		/* popl %eax ; movl $...,%eax */
-		__NR_sigreturn,
-		0x80cd,		/* int $0x80 */
-	};
-
-	frame = get_sigframe(ksig, regs, sizeof(*frame), &fp);
-	if (!access_ok(frame, sizeof(*frame)))
-		return -EFAULT;
-
-	/* no vdso: the return stub is the one in the frame */
-	if (ksig->ka.sa.sa_flags & SA_RESTORER)
-		restorer = ksig->ka.sa.sa_restorer;
-	else
-		restorer = &frame->retcode;
-
-	if (put_user(ksig->sig, &frame->sig) ||
-	    setup_sigcontext(&frame->sc, fp, regs, set->sig[0]) ||
-	    put_user(set->sig[1], &frame->extramask[0]) ||
-	    put_user((u32)(unsigned long)restorer, &frame->pretcode) ||
-	    copy_to_user(frame->retcode, &code, 8))
-		return -EFAULT;
-
-	enter_handler(ksig, regs, frame);
-	/* Make -mregparm=3 work */
-	regs->ax = ksig->sig;
-	regs->dx = 0;
-	regs->cx = 0;
-	return 0;
-}
-
-static int setup_rt_frame(struct ksignal *ksig, struct pt_regs *regs)
-{
-	sigset_t *set = sigmask_to_save();
 	struct rt_sigframe __user *frame;
-	void __user *restorer;
-	void __user *fp = NULL;
-	static const struct {
-		u8 movl;
-		u32 val;
-		u16 int80;
-		u8  pad;
-	} __packed code = {
-		0xb8,
-		__NR_rt_sigreturn,
-		0x80cd,
-		0,
-	};
+	struct frame_record __user *next;
+	struct frame_record record;
+	struct sigframe_records rec = { };
+	struct sigcontext __user *sc;
+	unsigned long sp;
+	size_t reclen;
+	int err = 0;
 
-	frame = get_sigframe(ksig, regs, sizeof(*frame), &fp);
-	if (!access_ok(frame, sizeof(*frame)))
+	sp = sigsp(regs->sp, ksig);
+	sp = round_down(sp - sizeof(struct frame_record), 16);
+	next = (struct frame_record __user *)sp;
+	sp = round_down(sp, 16) - round_up(sizeof(*frame), 16);
+	frame = (struct rt_sigframe __user *)sp;
+	if (!access_ok(frame, sp - (unsigned long)frame +
+		       sizeof(*frame) + sizeof(*next) + 16))
 		return -EFAULT;
 
+	err |= __put_user(0, &frame->uc.uc_flags);
+	err |= __put_user(NULL, &frame->uc.uc_link);
+	err |= __save_altstack(&frame->uc.uc_stack, regs->sp);
+
+	/* the frame record, so that an unwinder gets past the handler */
+	record.fp = regs->regs[29];
+	record.lr = regs->regs[30];
+	err |= __copy_to_user(next, &record, sizeof(record));
+
+	sc = &frame->uc.uc_mcontext;
+	err |= __copy_to_user(sc->regs, regs->regs, sizeof(regs->regs));
+	err |= __put_user(regs->sp, &sc->sp);
+	err |= __put_user(regs->pc, &sc->pc);
+	err |= __put_user(regs->pstate, &sc->pstate);
+	err |= __put_user(current->thread.fault_address, &sc->fault_address);
+	err |= __copy_to_user(&frame->uc.uc_sigmask, set, sizeof(*set));
+
+	fpsimd_to_user(&rec.fpsimd, regs);
+	if (current->thread.fault_code) {
+		rec.esr.head.magic = ESR_MAGIC;
+		rec.esr.head.size = sizeof(rec.esr);
+		rec.esr.esr = current->thread.fault_code;
+		reclen = sizeof(rec);
+	} else {
+		/* the terminator, where the ESR record would be */
+		reclen = sizeof(rec.fpsimd) + sizeof(rec.end);
+	}
+	err |= __copy_to_user(sc->__reserved, &rec, reclen);
+
+	if (ksig->ka.sa.sa_flags & SA_SIGINFO) {
+		err |= copy_siginfo_to_user(&frame->info, &ksig->info);
+		regs->regs[1] = (unsigned long)&frame->info;
+		regs->regs[2] = (unsigned long)&frame->uc;
+	}
+	if (err)
+		return -EFAULT;
+
+	regs->regs[0] = ksig->sig;
+	regs->sp = (unsigned long)frame;
+	regs->regs[29] = (unsigned long)&next->fp;
+	regs->pc = (unsigned long)ksig->ka.sa.sa_handler;
 	if (ksig->ka.sa.sa_flags & SA_RESTORER)
-		restorer = ksig->ka.sa.sa_restorer;
+		regs->regs[30] = (unsigned long)ksig->ka.sa.sa_restorer;
 	else
-		restorer = &frame->retcode;
-
-	if (put_user(ksig->sig, &frame->sig) ||
-	    put_user((u32)(unsigned long)&frame->info, &frame->pinfo) ||
-	    put_user((u32)(unsigned long)&frame->uc, &frame->puc) ||
-	    put_user(0, &frame->uc.uc_flags) ||
-	    put_user(0, &frame->uc.uc_link) ||
-	    __save_altstack(&frame->uc.uc_stack, regs->sp) ||
-	    put_user((u32)(unsigned long)restorer, &frame->pretcode) ||
-	    copy_to_user(frame->retcode, &code, 8) ||
-	    setup_sigcontext(&frame->uc.uc_mcontext, fp, regs, set->sig[0]) ||
-	    copy_to_user(&frame->uc.uc_sigmask, set, sizeof(*set)) ||
-	    copy_siginfo_to_user(&frame->info, &ksig->info))
-		return -EFAULT;
-
-	enter_handler(ksig, regs, frame);
-	/* Make -mregparm=3 work */
-	regs->ax = ksig->sig;
-	regs->dx = (unsigned long)&frame->info;
-	regs->cx = (unsigned long)&frame->uc;
+		regs->regs[30] = current->mm->context.sigpage;
 	return 0;
 }
 
 static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
 {
+	sigset_t *oldset = sigmask_to_save();
 	int failed;
 
-	/* Are we from a system call? */
-	if (syscall_get_nr(current, regs) != -1) {
-		/* If so, check system call restarting.. */
-		switch (syscall_get_error(current, regs)) {
-		case -ERESTART_RESTARTBLOCK:
-		case -ERESTARTNOHAND:
-			regs->ax = -EINTR;
-			break;
-
-		case -ERESTARTSYS:
-			if (!(ksig->ka.sa.sa_flags & SA_RESTART)) {
-				regs->ax = -EINTR;
-				break;
-			}
-			fallthrough;
-		case -ERESTARTNOINTR:
-			regs->ax = regs->orig_ax;
-			regs->ip -= 2;
-			break;
-		}
-		regs->orig_ax = -1;
-	}
-
-	if (ksig->ka.sa.sa_flags & SA_SIGINFO)
-		failed = setup_rt_frame(ksig, regs) < 0;
-	else
-		failed = setup_frame(ksig, regs) < 0;
-
-	if (!failed) {
-		/* a clean direction flag and a clean FPU for the handler */
-		wasm_set_flags(current, wasm_get_flags(current) &
-			       ~(X86_EFLAGS_DF | X86_EFLAGS_RF | X86_EFLAGS_TF));
-		wasm_cpu_reload_fpu(current);
-		current->thread.fx_valid = false;
-	}
-	signal_setup_done(failed, ksig, 0);
+	failed = setup_rt_frame(ksig, oldset, regs) < 0;
+	signal_setup_done(failed, ksig, test_thread_flag(TIF_SINGLESTEP));
 }
 
 void wasm_do_signal(struct pt_regs *regs)
 {
+	unsigned long continue_addr = 0, restart_addr = 0;
+	bool syscall = in_syscall(regs);
 	struct ksignal ksig;
+	int retval = 0;
+
+	/*
+	 * If we were from a system call, check for system call restarting,
+	 * as arch/arm64 does: set up for a restart first, undo it if a
+	 * handler runs that does not want it.
+	 */
+	if (syscall) {
+		continue_addr = regs->pc;
+		restart_addr = continue_addr - 4;
+		retval = regs->regs[0];
+
+		/* avoid additional syscall restarting via ret_to_user */
+		forget_syscall(regs);
+
+		switch (retval) {
+		case -ERESTARTNOHAND:
+		case -ERESTARTSYS:
+		case -ERESTARTNOINTR:
+		case -ERESTART_RESTARTBLOCK:
+			regs->regs[0] = regs->orig_x0;
+			regs->pc = restart_addr;
+			break;
+		}
+	}
 
 	if (get_signal(&ksig)) {
+		if (regs->pc == restart_addr &&
+		    (retval == -ERESTARTNOHAND ||
+		     retval == -ERESTART_RESTARTBLOCK ||
+		     (retval == -ERESTARTSYS &&
+		      !(ksig.ka.sa.sa_flags & SA_RESTART)))) {
+			regs->regs[0] = -EINTR;
+			regs->pc = continue_addr;
+		}
 		handle_signal(&ksig, regs);
 		return;
 	}
 
-	/* Did we come from a system call? */
-	if (syscall_get_nr(current, regs) != -1) {
-		/* Restart the system call - no handlers present */
-		switch (syscall_get_error(current, regs)) {
-		case -ERESTARTNOHAND:
-		case -ERESTARTSYS:
-		case -ERESTARTNOINTR:
-			regs->ax = regs->orig_ax;
-			regs->ip -= 2;
-			break;
-
-		case -ERESTART_RESTARTBLOCK:
-			regs->ax = __NR_restart_syscall;
-			regs->ip -= 2;
-			break;
-		}
-		regs->orig_ax = -1;
+	/* no handler: restart_syscall() for the calls that need it */
+	if (syscall && regs->pc == restart_addr) {
+		if (retval == -ERESTART_RESTARTBLOCK)
+			regs->regs[8] = __NR_restart_syscall;
 	}
 
-	/*
-	 * If there's no signal to deliver, we just put the saved sigmask
-	 * back.
-	 */
 	restore_saved_sigmask();
 }

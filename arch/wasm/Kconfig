@@ -1,36 +1,35 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Linux as a WebAssembly module: the kernel is wasm32 code, user programs are
-# i386 Linux programs that run in an x86 CPU emulator (v86 in user mode) which
-# shares the linear memory with the kernel and walks the page tables of the
-# kernel like hardware.
+# Linux as a WebAssembly module. The kernel is built as wasm64 and lowered to a
+# 32-bit memory afterwards (arch/wasm/boot/link.sh). User programs are arm64
+# Linux programs: an AArch64 emulator for EL0 (another module in the same
+# linear memory, include/asm/a64_cpu.h) runs them and walks the page tables
+# of the kernel like hardware.
 
 config WASM
 	def_bool y
-	select ARCH_32BIT_OFF_T
+	select ARCH_HAS_ELF_RANDOMIZE
 	select ARCH_HAS_PTE_SPECIAL
+	select ARCH_HAS_SETUP_ADDITIONAL_PAGES
 	select ARCH_HAS_STRNCPY_FROM_USER
 	select ARCH_HAS_STRNLEN_USER
 	select ARCH_HAS_SYSCALL_WRAPPER
 	select ARCH_NO_PREEMPT
-	select ARCH_WANT_IPC_PARSE_VERSION
-	select CLONE_BACKWARDS
-	select GENERIC_ATOMIC64
+	select ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT
 	select GENERIC_CPU_DEVICES
 	select GENERIC_IRQ_SHOW
+	select HAVE_ARCH_MMAP_RND_BITS
+	select HAVE_ARCH_SECCOMP_FILTER
 	select HAVE_PAGE_SIZE_4KB
-	select HAVE_UID16
 	select LOCK_MM_AND_FIND_VMA
-	select MODULES_USE_ELF_REL
+	select MODULES_USE_ELF_RELA
 	select NO_IOPORT_MAP
-	select OLD_SIGACTION
-	select OLD_SIGSUSPEND3
 	select THREAD_INFO_IN_TASK
 	select TRACE_IRQFLAGS_SUPPORT
 	select UACCESS_SOFT
 	select VMALLOC_FLAT
 
-config 32BIT
+config 64BIT
 	def_bool y
 
 config MMU
@@ -59,7 +58,13 @@ config GENERIC_CALIBRATE_DELAY
 
 config PGTABLE_LEVELS
 	int
-	default 2
+	default 4
+
+config ARCH_MMAP_RND_BITS_MIN
+	default 18
+
+config ARCH_MMAP_RND_BITS_MAX
+	default 33
 
 config HZ
 	int
@@ -78,12 +83,12 @@ config PAGE_OFFSET
 
 config WASM_KERNEL_BASE
 	hex "Address of the kernel image in the linear memory"
-	default 0x01200000
+	default 0x01000000
 	help
-	  The CPU emulator has its static data at the start of the linear
-	  memory (v86: 17.2 MiB). The kernel image is linked above it. The
-	  physical memory of the kernel is the linear memory: physical
-	  address 0 is address 0, and everything below the end of the
+	  The CPU emulator has its statics, tables and caches at the start of
+	  the linear memory, up to A64_CPU_END. The kernel image is linked
+	  above that. The physical memory of the kernel is the linear memory:
+	  physical address 0 is address 0, and everything below the end of the
 	  kernel image is reserved.
 
 config HVC_WASM

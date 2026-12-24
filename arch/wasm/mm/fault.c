@@ -7,14 +7,14 @@
 #include <linux/perf_event.h>
 #include <linux/uaccess.h>
 #include <asm/traps.h>
-#include <asm/fault.h>
+#include <asm/a64_cpu.h>
 
 /*
- * Makes the page of @address present for a read or a write, as the fault
+ * Makes the page of @address present for @access (enum a64_access), as the fault
  * handler of a CPU would. Returns 0, or a signal with its code in @si_code.
  * @regs is NULL when the access is one of the kernel (mm/uaccess.c).
  */
-int wasm_fault(unsigned long address, bool write, struct pt_regs *regs,
+int wasm_fault(unsigned long address, unsigned int access, struct pt_regs *regs,
 	       int *si_code)
 {
 	struct mm_struct *mm = current->mm;
@@ -31,8 +31,10 @@ int wasm_fault(unsigned long address, bool write, struct pt_regs *regs,
 	else
 		/* a kernel access ends for a fatal signal only */
 		flags &= ~FAULT_FLAG_INTERRUPTIBLE;
-	if (write)
+	if (access == A64_WRITE)
 		flags |= FAULT_FLAG_WRITE;
+	else if (access == A64_EXEC)
+		flags |= FAULT_FLAG_INSTRUCTION;
 
 	perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS, 1, regs, address);
 retry:
@@ -41,8 +43,11 @@ retry:
 		return SIGSEGV;
 
 	*si_code = SEGV_ACCERR;
-	if (write) {
+	if (access == A64_WRITE) {
 		if (unlikely(!(vma->vm_flags & VM_WRITE)))
+			goto bad_area;
+	} else if (access == A64_EXEC) {
+		if (unlikely(!(vma->vm_flags & VM_EXEC)))
 			goto bad_area;
 	} else if (unlikely(!(vma->vm_flags & (VM_READ | VM_EXEC | VM_WRITE)))) {
 		goto bad_area;
@@ -83,26 +88,4 @@ retry:
 bad_area:
 	mmap_read_unlock(mm);
 	return SIGSEGV;
-}
-
-/* A page fault of user code: #PF of the CPU emulator */
-void do_page_fault(struct pt_regs *regs, unsigned long error_code,
-		   unsigned long address)
-{
-	int si_code;
-	int sig;
-
-	sig = wasm_fault(address, error_code & PF_WRITE, regs, &si_code);
-	if (likely(!sig))
-		return;
-
-	current->thread.cr2 = address;
-	current->thread.trap_nr = 14;
-	current->thread.error_code = error_code | PF_USER;
-	if (show_unhandled_signals && unhandled_signal(current, sig) &&
-	    printk_ratelimit())
-		pr_info("%s[%d]: segfault at %lx ip %08lx sp %08lx error %lx\n",
-			current->comm, task_pid_nr(current), address, regs->ip,
-			regs->sp, error_code);
-	force_sig_fault(sig, si_code, (void __user *)address);
 }
