@@ -16,6 +16,7 @@
  */
 
 #include <linux/etherdevice.h>
+#include <linux/ethtool.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
@@ -190,6 +191,48 @@ static const struct net_device_ops wasm_net_ops = {
 	.ndo_set_mac_address = eth_mac_addr,
 };
 
+/* programs ask who they talk to (the diagnostics of MongoDB, ethtool -i) */
+static void wasm_net_get_drvinfo(struct net_device *dev,
+				 struct ethtool_drvinfo *info)
+{
+	strscpy(info->driver, "wasm_net", sizeof(info->driver));
+	strscpy(info->bus_info, "host", sizeof(info->bus_info));
+}
+
+static const char wasm_net_stat_names[][ETH_GSTRING_LEN] = {
+	"rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "rx_dropped", "tx_dropped",
+};
+
+static int wasm_net_get_sset_count(struct net_device *dev, int sset)
+{
+	return sset == ETH_SS_STATS ? ARRAY_SIZE(wasm_net_stat_names) : -EOPNOTSUPP;
+}
+
+static void wasm_net_get_strings(struct net_device *dev, u32 sset, u8 *data)
+{
+	if (sset == ETH_SS_STATS)
+		memcpy(data, wasm_net_stat_names, sizeof(wasm_net_stat_names));
+}
+
+static void wasm_net_get_stats(struct net_device *dev,
+			       struct ethtool_stats *stats, u64 *data)
+{
+	data[0] = dev->stats.rx_packets;
+	data[1] = dev->stats.tx_packets;
+	data[2] = dev->stats.rx_bytes;
+	data[3] = dev->stats.tx_bytes;
+	data[4] = dev->stats.rx_dropped;
+	data[5] = dev->stats.tx_dropped;
+}
+
+static const struct ethtool_ops wasm_net_ethtool_ops = {
+	.get_drvinfo		= wasm_net_get_drvinfo,
+	.get_link		= ethtool_op_get_link,
+	.get_sset_count		= wasm_net_get_sset_count,
+	.get_strings		= wasm_net_get_strings,
+	.get_ethtool_stats	= wasm_net_get_stats,
+};
+
 static int __init wasm_net_init(void)
 {
 	struct net_device *dev;
@@ -206,6 +249,7 @@ static int __init wasm_net_init(void)
 		return -ENOMEM;
 	net = netdev_priv(dev);
 	dev->netdev_ops = &wasm_net_ops;
+	dev->ethtool_ops = &wasm_net_ethtool_ops;
 	dev->irq = WASM_IRQ_NET;
 	eth_hw_addr_set(dev, mac);
 	dev->min_mtu = ETH_MIN_MTU;
