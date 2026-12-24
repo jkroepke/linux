@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Time is the monotonic clock of the host. The timer is a deadline that the
+ * kernel compares with the clock where it can take an interrupt.
+ */
+
+#include <linux/init.h>
+#include <linux/clocksource.h>
+#include <linux/clockchips.h>
+#include <linux/hardirq.h>
+#include <linux/sched_clock.h>
+#include <linux/timekeeping.h>
+#include <linux/delay.h>
+#include <asm/host.h>
+
+static u64 timer_deadline = U64_MAX;
+
+u64 wasm_clock_ns(void)
+{
+	return (u64)(wasm_host_now() * 1e6);
+}
+
+u64 sched_clock(void)
+{
+	return wasm_clock_ns();
+}
+
+static u64 wasm_clocksource_read(struct clocksource *cs)
+{
+	return wasm_clock_ns();
+}
+
+static struct clocksource wasm_clocksource = {
+	.name	= "host",
+	.rating	= 300,
+	.read	= wasm_clocksource_read,
+	.mask	= CLOCKSOURCE_MASK(64),
+	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
+};
+
+static int wasm_timer_set_next_event(unsigned long delta,
+				     struct clock_event_device *evt)
+{
+	timer_deadline = wasm_clock_ns() + delta;
+	return 0;
+}
+
+static int wasm_timer_shutdown(struct clock_event_device *evt)
+{
+	timer_deadline = U64_MAX;
+	return 0;
+}
+
+static struct clock_event_device wasm_clockevent = {
+	.name			= "host",
+	.features		= CLOCK_EVT_FEAT_ONESHOT,
+	.rating			= 300,
+	.set_next_event		= wasm_timer_set_next_event,
+	.set_state_shutdown	= wasm_timer_shutdown,
+	.set_state_oneshot	= wasm_timer_shutdown,
+};
+
+/* Runs the timer interrupt if it is due. Called with interrupts off. */
+void wasm_timer_poll(void)
+{
+	if (timer_deadline == U64_MAX || wasm_clock_ns() < timer_deadline)
+		return;
+	timer_deadline = U64_MAX;
+	irq_enter();
+	wasm_clockevent.event_handler(&wasm_clockevent);
+	irq_exit();
+}
+
+/* How long idle may sleep: milliseconds, 0 for not at all, -1 for ever */
+s64 wasm_timer_sleep_ms(void)
+{
+	u64 now;
+
+	if (timer_deadline == U64_MAX)
+		return -1;
+	now = wasm_clock_ns();
+	if (now >= timer_deadline)
+		return 0;
+	return div_u64(timer_deadline - now + NSEC_PER_MSEC - 1, NSEC_PER_MSEC);
+}
+
+void read_persistent_clock64(struct timespec64 *ts)
+{
+	*ts = ns_to_timespec64((u64)(wasm_host_realtime() * 1e6));
+}
+
+void __init time_init(void)
+{
+	clocksource_register_hz(&wasm_clocksource, NSEC_PER_SEC);
+	wasm_clockevent.cpumask = cpumask_of(0);
+	clockevents_config_and_register(&wasm_clockevent, NSEC_PER_SEC,
+					1000, 0x7fffffff);
+}
+
+void calibrate_delay(void)
+{
+	loops_per_jiffy = 1000000;
+}

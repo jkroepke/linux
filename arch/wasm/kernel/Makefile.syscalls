@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0
+
+# The system calls of i386: syscalls/syscall.tbl is a copy of
+# arch/x86/entry/syscalls/syscall_32.tbl
+syscall_abis_32 := i386
+syscalltbl := $(srctree)/arch/wasm/kernel/syscalls/syscall.tbl
