@@ -134,3 +134,12 @@ config HVCS
 	  will depend on arch specific APIs exported from hvcserver.ko
 	  which will also be compiled when this driver is built as a
 	  module.
+
+config HVC_WASM_POD
+	bool "Line to the init of a pod (WebAssembly)"
+	depends on WASM && TTY
+	select HVC_DRIVER
+	select HVC_IRQ
+	help
+	  /dev/hvc1 is a second terminal of the host, beside the console.
+	  The host and the init of a pod talk over it.
