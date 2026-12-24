@@ -37,15 +37,19 @@ extern unsigned long wasm_elf_hwcap, wasm_elf_hwcap2;
 #define SET_PERSONALITY(ex) \
 	set_personality(PER_LINUX | (current->personality & (~PER_MASK)))
 
-/*
- * No vdso: the page with the return of a signal handler is not an ELF
- * image (kernel/signal.c), so there is no AT_SYSINFO_EHDR.
- */
 #define WASM_MINSIGSTKSZ	4720
-#define ARCH_DLINFO	NEW_AUX_ENT(AT_MINSIGSTKSZ, WASM_MINSIGSTKSZ)
+/* the vdso (kernel/vdso.c); two entries: AT_VECTOR_SIZE_ARCH */
+#define ARCH_DLINFO							\
+do {									\
+	NEW_AUX_ENT(AT_SYSINFO_EHDR, current->mm->context.vdso);	\
+	NEW_AUX_ENT(AT_MINSIGSTKSZ, WASM_MINSIGSTKSZ);			\
+} while (0)
 
 #define ARCH_HAS_SETUP_ADDITIONAL_PAGES 1
 struct linux_binprm;
 int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp);
+struct mm_struct;
+unsigned long wasm_vdso_map(struct mm_struct *mm);
+void wasm_vdso_init(void);
 
 #endif
