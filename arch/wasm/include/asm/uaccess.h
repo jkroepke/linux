@@ -55,6 +55,17 @@ static inline int wasm_put_user_fn(size_t size, void __user *to, void *from)
 	return raw_copy_to_user(to, from, size) ? -EFAULT : 0;
 }
 
+/*
+ * Kernel memory is the linear memory: an access to it does not fault (out
+ * of its bounds, the engine ends the kernel). Without these, the generic
+ * code would take the kernel address for one of user space.
+ */
+#define HAVE_GET_KERNEL_NOFAULT
+#define __get_kernel_nofault(dst, src, type, err_label)	\
+	(*(type *)(dst) = *(const type *)(src))
+#define __put_kernel_nofault(dst, src, type, err_label)	\
+	(*(type *)(dst) = *(const type *)(src))
+
 #include <asm-generic/uaccess.h>
 
 #endif
