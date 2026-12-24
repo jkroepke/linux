@@ -11,12 +11,12 @@
 
 static ssize_t wasm_hvc_get(uint32_t vtermno, u8 *buf, size_t count)
 {
-	return wasm_host_read((char *)buf, count);
+	return wasm_host_read(WASM_PTR(buf), count);
 }
 
 static ssize_t wasm_hvc_put(uint32_t vtermno, const u8 *buf, size_t count)
 {
-	wasm_host_write(1, (const char *)buf, count);
+	wasm_host_write(1, WASM_PTR(buf), count);
 	return count;
 }
 

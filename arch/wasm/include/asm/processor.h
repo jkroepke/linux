@@ -6,18 +6,15 @@
 #include <asm/ptrace.h>
 #include <asm/page.h>
 
-/* User space is that of i386 with a 3G/1G split, without the kernel in it */
-#define TASK_SIZE		0xC0000000UL
+/*
+ * User space is that of arm64 with 48-bit addresses. The kernel is not in
+ * it, so all of the space that four levels of page tables reach is free.
+ */
+#define TASK_SIZE		(1UL << 48)
 #define TASK_SIZE_MAX		TASK_SIZE
 #define STACK_TOP		TASK_SIZE
 #define STACK_TOP_MAX		STACK_TOP
-#define TASK_UNMAPPED_BASE	PAGE_ALIGN(TASK_SIZE / 3)
-
-#define GDT_ENTRY_TLS_MIN	6
-#define GDT_ENTRY_TLS_ENTRIES	3
-#define GDT_ENTRY_TLS_MAX	(GDT_ENTRY_TLS_MIN + GDT_ENTRY_TLS_ENTRIES - 1)
-#define __USER_CS		0x73
-#define __USER_DS		0x7b
+#define TASK_UNMAPPED_BASE	PAGE_ALIGN(TASK_SIZE / 4)
 
 #ifndef __ASSEMBLER__
 
@@ -29,18 +26,9 @@ struct thread_struct {
 	/* a kernel thread starts with fn(arg) */
 	int		(*kthread_fn)(void *);
 	void		*kthread_arg;
-	/* set_thread_area: the descriptors of GDT entries 6 to 8 */
-	u64		tls_array[GDT_ENTRY_TLS_ENTRIES];
-	unsigned long	fsbase, gsbase;
-	/* page fault state for signals */
-	unsigned long	cr2;
-	unsigned long	trap_nr;
-	unsigned long	error_code;
-	/* FXSAVE image; valid unless this task owns the FPU of the emulator */
-	bool		fx_valid;
-	/* pt_regs has eflags that the emulator does not have */
-	bool		flags_dirty;
-	u8		fx[512] __aligned(16);
+	/* of the last fault, for the signal frame */
+	unsigned long	fault_address;
+	unsigned long	fault_code;
 };
 
 #define INIT_THREAD { }
@@ -51,12 +39,11 @@ void wasm_cpu_relax(void);
 #define task_pt_regs(tsk) \
 	((struct pt_regs *)(task_stack_page(tsk) + THREAD_SIZE) - 1)
 
-#define KSTK_EIP(tsk)	(task_pt_regs(tsk)->ip)
+#define KSTK_EIP(tsk)	(task_pt_regs(tsk)->pc)
 #define KSTK_ESP(tsk)	(task_pt_regs(tsk)->sp)
 
-void start_thread(struct pt_regs *regs, unsigned long ip, unsigned long sp);
+void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp);
 unsigned long __get_wchan(struct task_struct *p);
-
 
 #define current_text_addr()	({ (void *)0; })
 

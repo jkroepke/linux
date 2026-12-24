@@ -2,49 +2,49 @@
 #ifndef _ASM_WASM_ELF_H
 #define _ASM_WASM_ELF_H
 
-/* User programs are ELF files for i386 */
+/* User programs are ELF files for arm64 */
 
 #include <asm/ptrace.h>
-#include <asm/user.h>
 #include <asm/page.h>
+#include <asm/processor.h>
 
 typedef unsigned long elf_greg_t;
 
-#define ELF_NGREG (sizeof(struct user_regs_struct) / sizeof(elf_greg_t))
+#define ELF_NGREG (sizeof(struct user_pt_regs) / sizeof(elf_greg_t))
 typedef elf_greg_t elf_gregset_t[ELF_NGREG];
+typedef struct user_fpsimd_state elf_fpregset_t;
 
-/* FXSAVE image */
-typedef struct { unsigned char fx[512]; } elf_fpregset_t;
-
-#define R_386_NONE	0
-#define R_386_32	1
-#define R_386_PC32	2
-
-#define ELF_CLASS	ELFCLASS32
+#define ELF_CLASS	ELFCLASS64
 #define ELF_DATA	ELFDATA2LSB
-#define ELF_ARCH	EM_386
+#define ELF_ARCH	EM_AARCH64
 
-#define elf_check_arch(x) \
-	(((x)->e_machine == EM_386) || ((x)->e_machine == EM_486))
+#define elf_check_arch(x)	((x)->e_machine == EM_AARCH64)
 
-/* What the kernel of i386 leaves in the registers of a new program */
-#define ELF_PLAT_INIT(_r, load_addr)		\
-	do {					\
-	_r->bx = 0; _r->cx = 0; _r->dx = 0;	\
-	_r->si = 0; _r->di = 0; _r->bp = 0;	\
-	_r->ax = 0;				\
-} while (0)
+/* arm64 leaves no register set but x0, which the loader of ld.so ignores */
+#define ELF_PLAT_INIT(_r, load_addr)	do { } while (0)
 
+/* as arm64 with 4 KiB pages */
 #define ELF_EXEC_PAGESIZE	4096
-#define ELF_ET_DYN_BASE		(TASK_SIZE / 3 * 2)
+#define ELF_ET_DYN_BASE		(2 * TASK_SIZE / 3)
 #define CORE_DUMP_USE_REGSET
 
-/* CPUID 1 EDX of the CPU emulator: wasm_elf_hwcap (kernel/setup.c) */
-extern unsigned long wasm_elf_hwcap;
+/* what the CPU emulator implements (struct a64_info), kernel/setup.c */
+extern unsigned long wasm_elf_hwcap, wasm_elf_hwcap2;
 #define ELF_HWCAP		(wasm_elf_hwcap)
-#define ELF_PLATFORM		("i686")
+#define ELF_HWCAP2		(wasm_elf_hwcap2)
+#define ELF_PLATFORM		("aarch64")
 
 #define SET_PERSONALITY(ex) \
 	set_personality(PER_LINUX | (current->personality & (~PER_MASK)))
+
+/*
+ * No vdso: the page with the return of a signal handler is not an ELF
+ * image (kernel/signal.c), so there is no AT_SYSINFO_EHDR.
+ */
+#define WASM_MINSIGSTKSZ	4720
+#define ARCH_DLINFO	NEW_AUX_ENT(AT_MINSIGSTKSZ, WASM_MINSIGSTKSZ)
+
+struct linux_binprm;
+int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp);
 
 #endif

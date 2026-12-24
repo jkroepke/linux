@@ -5,8 +5,9 @@
 #include <linux/mm_types.h>
 
 /*
- * The TLB is that of the CPU emulator, and it holds entries of one address
- * space: the one that switch_mm() loaded last (mm/tlb.c).
+ * The TLB is the cache of translations of the CPU emulator, by ASID
+ * (mm/tlb.c). It needs a flush only when an entry is taken away or gets
+ * fewer rights; the kernel itself walks the page tables for every access.
  */
 void flush_tlb_all(void);
 void flush_tlb_mm(struct mm_struct *mm);

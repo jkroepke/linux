@@ -17,7 +17,7 @@
 #include <linux/elfcore.h>
 #include <linux/init_task.h>
 #include <asm/host.h>
-#include <asm/v86.h>
+#include <asm/cpu.h>
 #include <asm/switch_to.h>
 #include <asm/processor.h>
 
@@ -43,6 +43,18 @@ unsigned long wasm_switch_prepare(struct task_struct *prev, unsigned long sp,
 	wasm_last_task = prev;
 	wasm_current = next;
 	return next->thread.sp;
+}
+
+void wasm_switch(struct task_struct *prev, struct task_struct *next);
+void wasm_switch(struct task_struct *prev, struct task_struct *next)
+{
+	wasm_host_switch(WASM_PTR(prev), WASM_PTR(next));
+}
+
+void wasm_switch_final(struct task_struct *next);
+void wasm_switch_final(struct task_struct *next)
+{
+	wasm_host_switch_last(WASM_PTR(next));
 }
 
 /* The task that is switched away from has exited: its stack can go */
@@ -91,56 +103,29 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 
 	p->thread.kthread_fn = NULL;
 	*regs = *current_pt_regs();
-	regs->ax = 0;
+	regs->regs[0] = 0;
 	if (args->stack)
 		regs->sp = args->stack;
-
-	if (args->flags & CLONE_SETTLS) {
-		extern int wasm_set_thread_area(struct task_struct *p,
-						void __user *u_info, int can_allocate);
-		return wasm_set_thread_area(p, (void __user *)args->tls, 0);
-	}
-	return 0;
-}
-
-int arch_dup_task_struct(struct task_struct *dst, struct task_struct *src)
-{
-	/* the child starts with the FPU state of the parent */
-	wasm_cpu_save_fpu(src);
-	*dst = *src;
+	if (args->flags & CLONE_SETTLS)
+		regs->cpu.tpidr = args->tls;
 	return 0;
 }
 
 void arch_release_task_struct(struct task_struct *tsk)
 {
-	wasm_cpu_drop(tsk);
-	wasm_host_task_free(tsk);
+	wasm_host_task_free(WASM_PTR(tsk));
 }
 
 void flush_thread(void)
 {
-	struct thread_struct *t = &current->thread;
-
-	wasm_cpu_drop(current);
-	memset(t->tls_array, 0, sizeof(t->tls_array));
-	t->fsbase = 0;
-	t->gsbase = 0;
-	t->fx_valid = false;
 }
 
-void start_thread(struct pt_regs *regs, unsigned long ip, unsigned long sp)
+void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
 {
-	regs->fs = 0;
-	regs->gs = 0;
-	regs->ds = __USER_DS;
-	regs->es = __USER_DS;
-	regs->ss = __USER_DS;
-	regs->cs = __USER_CS;
-	regs->ip = ip;
+	memset(regs, 0, sizeof(*regs));
+	regs->pc = pc;
 	regs->sp = sp;
-	regs->flags = 0x200;
-	regs->orig_ax = -1;
-	wasm_cpu_drop(current);
+	regs->syscallno = NO_SYSCALL;
 }
 
 void arch_cpu_idle(void)
@@ -173,15 +158,16 @@ unsigned long __get_wchan(struct task_struct *p)
 
 void show_regs(struct pt_regs *regs)
 {
+	int i;
+
 	show_regs_print_info(KERN_DEFAULT);
-	pr_info("EIP: %08lx EFLAGS: %08lx ORIG_EAX: %08lx\n",
-		regs->ip, regs->flags, regs->orig_ax);
-	pr_info("EAX: %08lx EBX: %08lx ECX: %08lx EDX: %08lx\n",
-		regs->ax, regs->bx, regs->cx, regs->dx);
-	pr_info("ESI: %08lx EDI: %08lx EBP: %08lx ESP: %08lx\n",
-		regs->si, regs->di, regs->bp, regs->sp);
-	pr_info("DS: %04x ES: %04x FS: %04x GS: %04x SS: %04x\n",
-		regs->ds, regs->es, regs->fs, regs->gs, regs->ss);
+	pr_info("pc : %016llx lr : %016llx pstate: %08llx\n",
+		regs->pc, regs->regs[30], regs->pstate);
+	pr_info("sp : %016llx tpidr: %016llx\n", regs->sp, regs->cpu.tpidr);
+	for (i = 0; i < 30; i += 3)
+		pr_info("x%-2d: %016llx x%-2d: %016llx x%-2d: %016llx\n",
+			i, regs->regs[i], i + 1, regs->regs[i + 1],
+			i + 2, regs->regs[i + 2]);
 }
 
 void show_stack(struct task_struct *task, unsigned long *sp, const char *loglvl)

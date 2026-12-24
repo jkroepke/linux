@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: GPL-2.0
 
-# The system calls of i386: syscalls/syscall.tbl is a copy of
-# arch/x86/entry/syscalls/syscall_32.tbl
-syscall_abis_32 := i386
-syscalltbl := $(srctree)/arch/wasm/kernel/syscalls/syscall.tbl
+# The system calls of arm64: scripts/syscall.tbl with its ABIs
+syscall_abis_64 += renameat rlimit memfd_secret

@@ -12,7 +12,7 @@
 #include <asm/processor.h>
 
 #define __access_ok(addr, size) \
-	((unsigned long)(addr) <= TASK_SIZE_MAX && (size) <= TASK_SIZE_MAX - (unsigned long)(addr))
+	((unsigned long)(addr) <= TASK_SIZE_MAX && (unsigned long)(size) <= TASK_SIZE_MAX - (unsigned long)(addr))
 
 unsigned long raw_copy_from_user(void *to, const void __user *from, unsigned long n);
 unsigned long raw_copy_to_user(void __user *to, const void *from, unsigned long n);
