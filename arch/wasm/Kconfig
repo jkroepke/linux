@@ -91,6 +91,16 @@ config WASM_KERNEL_BASE
 	  physical address 0 is address 0, and everything below the end of the
 	  kernel image is reserved.
 
+config WASM_SNAPSHOT
+	bool "A snapshot of the running kernel"
+	default y
+	help
+	  A system call of the architecture (244) with which PID 1 lets the
+	  host save the memory. A kernel that the host starts from that
+	  memory goes on after the call, which returns 1 then. The other
+	  tasks must be kernel threads that sleep in their main loop: they
+	  have no stack in the saved memory and start their function again.
+
 config HVC_WASM
 	bool "Console of the host"
 	depends on TTY

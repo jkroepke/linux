@@ -2,6 +2,7 @@
 
 obj-y += entry.o setup.o process.o traps.o syscall.o sys.o signal.o
 obj-y += time.o irq.o ptrace.o sections-data.o
+obj-$(CONFIG_WASM_SNAPSHOT) += snapshot.o
 
 # The start and stop symbols of the sections: first and last in the link
 always-y += sections-head.o sections-tail.o

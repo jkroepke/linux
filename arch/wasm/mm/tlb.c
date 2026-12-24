@@ -53,6 +53,12 @@ void wasm_mm_load(struct mm_struct *mm)
 	a64_set_space(__pa(mm->pgd), id & ASID_MASK);
 }
 
+/* The CPU emulator is new: it has no address space and no translations */
+void wasm_tlb_forget(void)
+{
+	loaded_mm = NULL;
+}
+
 /* The ASID of @mm if the emulator can have translations of it */
 static inline bool mm_asid(struct mm_struct *mm, u32 *asid)
 {

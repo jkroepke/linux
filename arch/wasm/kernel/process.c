@@ -20,6 +20,7 @@
 #include <asm/cpu.h>
 #include <asm/switch_to.h>
 #include <asm/processor.h>
+#include <asm/traps.h>
 
 struct task_struct *wasm_current = &init_task;
 static struct task_struct *wasm_last_task;
@@ -78,6 +79,11 @@ __visible void wasm_task_entry(void)
 {
 	int (*fn)(void *) = current->thread.kthread_fn;
 
+	if (IS_ENABLED(CONFIG_WASM_SNAPSHOT) && unlikely(wasm_resume_pending)) {
+		/* the task that took the snapshot goes on in a new kernel */
+		wasm_resume_kernel();
+		wasm_user_loop();
+	}
 	schedule_tail(wasm_last_task);
 	if (fn) {
 		current->thread.kthread_fn = NULL;

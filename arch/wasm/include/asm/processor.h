@@ -26,12 +26,16 @@ struct thread_struct {
 	/* a kernel thread starts with fn(arg) */
 	int		(*kthread_fn)(void *);
 	void		*kthread_arg;
+	/* a kernel thread that runs its function again, see snapshot.c */
+	bool		restarted;
 	/* of the last fault, for the signal frame */
 	unsigned long	fault_address;
 	unsigned long	fault_code;
 };
 
 #define INIT_THREAD { }
+
+#define arch_kthread_restarted()	(current->thread.restarted)
 
 #define cpu_relax()	wasm_cpu_relax()
 void wasm_cpu_relax(void);

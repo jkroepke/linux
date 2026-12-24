@@ -33,6 +33,8 @@ WASM_HOST(realtime) double wasm_host_realtime(void);
 WASM_HOST(random) void wasm_host_random(wasm_ptr_t buf, u32 len);
 /* 0 power off, 1 halt, 2 restart, 3 panic. Does not return. */
 WASM_HOST(exit) void wasm_host_exit(int how);
+/* saves the memory for wasm_resume(); the kernel that calls it ends here */
+WASM_HOST(snapshot) void wasm_host_snapshot(void);
 
 /*
  * Suspends. The stack of the caller is parked as that of @prev, and the

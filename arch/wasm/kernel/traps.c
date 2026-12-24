@@ -103,6 +103,12 @@ static void do_syscall(struct pt_regs *regs)
 	regs->orig_x0 = regs->regs[0];
 	regs->syscallno = nr;
 
+	/* not in the table: the task must hold nothing when the memory is saved */
+	if (IS_ENABLED(CONFIG_WASM_SNAPSHOT) && unlikely(nr == __NR_wasm_snapshot)) {
+		regs->regs[0] = wasm_snapshot(regs);
+		return;
+	}
+
 	if (unlikely(flags & _TIF_SYSCALL_WORK)) {
 		/* a tracer sees -ENOSYS and may change the call or skip it */
 		regs->regs[0] = -ENOSYS;
@@ -228,13 +234,19 @@ void wasm_user_loop(void)
 	}
 }
 
-void __init wasm_cpu_init(void)
+/* also for a CPU emulator that is new under a kernel that is not */
+void wasm_cpu_setup(void)
 {
 	int abi = a64_init();
 
 	if (abi != A64_ABI)
 		panic("the CPU emulator has ABI %d, the kernel %d", abi, A64_ABI);
 	wasm_cpu_info = (struct a64_info *)(unsigned long)a64_info();
+}
+
+void __init wasm_cpu_init(void)
+{
+	wasm_cpu_setup();
 	/* with HWCAP_CPUID the CPU emulates the reads of the ID registers */
 	wasm_elf_hwcap = wasm_cpu_info->hwcap;
 	wasm_elf_hwcap2 = wasm_cpu_info->hwcap2;
