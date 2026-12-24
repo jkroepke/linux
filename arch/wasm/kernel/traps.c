@@ -143,7 +143,7 @@ static void slice_end(void)
 	u64 now;
 
 	local_irq_disable();
-	wasm_timer_poll();
+	wasm_timer_poll(true);
 	wasm_do_irqs();
 	local_irq_enable();
 
@@ -235,10 +235,7 @@ void __init wasm_cpu_init(void)
 	if (abi != A64_ABI)
 		panic("the CPU emulator has ABI %d, the kernel %d", abi, A64_ABI);
 	wasm_cpu_info = (struct a64_info *)(unsigned long)a64_info();
-	/*
-	 * HWCAP_CPUID promises that the kernel emulates reads of the ID
-	 * registers; it does not.
-	 */
-	wasm_elf_hwcap = wasm_cpu_info->hwcap & ~(unsigned long)HWCAP_CPUID;
+	/* with HWCAP_CPUID the CPU emulates the reads of the ID registers */
+	wasm_elf_hwcap = wasm_cpu_info->hwcap;
 	wasm_elf_hwcap2 = wasm_cpu_info->hwcap2;
 }

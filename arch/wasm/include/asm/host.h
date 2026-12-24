@@ -61,7 +61,7 @@ unsigned long wasm_get_sp(void);
 
 /* kernel/time.c */
 u64 wasm_clock_ns(void);
-void wasm_timer_poll(void);
+void wasm_timer_poll(bool user);
 s64 wasm_timer_sleep_ms(void);
 
 /* kernel/irq.c */

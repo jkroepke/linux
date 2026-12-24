@@ -134,7 +134,7 @@ void arch_cpu_idle(void)
 
 	if (!wasm_irq_pending && ms != 0)
 		wasm_host_idle(ms);
-	wasm_timer_poll();
+	wasm_timer_poll(false);
 	wasm_do_irqs();
 }
 
@@ -145,7 +145,7 @@ void wasm_cpu_relax(void)
 		unsigned long flags;
 
 		local_irq_save(flags);
-		wasm_timer_poll();
+		wasm_timer_poll(false);
 		wasm_do_irqs();
 		local_irq_restore(flags);
 	}
