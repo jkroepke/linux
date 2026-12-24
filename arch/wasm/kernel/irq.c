@@ -42,7 +42,7 @@ void wasm_irq_poll(void)
 {
 	wasm_irq_count = 0;
 	wasm_irq_enabled = 0;
-	wasm_timer_poll();
+	wasm_timer_poll(false);
 	wasm_do_irqs();
 	wasm_irq_enabled = 1;
 }

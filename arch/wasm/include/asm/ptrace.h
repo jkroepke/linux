@@ -39,7 +39,12 @@ struct pt_regs {
 
 #define MAX_REG_OFFSET	offsetof(struct pt_regs, pstate)
 
-#define user_mode(regs)			1
+/*
+ * Only user code has registers. The timer interrupt passes
+ * wasm_kernel_regs when it is taken (polled) in the kernel.
+ */
+extern struct pt_regs wasm_kernel_regs;
+#define user_mode(regs)			((regs) != &wasm_kernel_regs)
 #define instruction_pointer(regs)	((regs)->pc)
 #define user_stack_pointer(regs)	((regs)->sp)
 #define frame_pointer(regs)		((regs)->regs[29])

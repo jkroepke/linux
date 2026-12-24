@@ -95,7 +95,10 @@ void __init setup_arch(char **cmdline_p)
 	paging_init();
 	wasm_cpu_init();
 
-	/* else the first getrandom() collects timer jitter for seconds */
+	/*
+	 * Else the first getrandom() collects timer jitter: one bit per
+	 * tick, 2.6 s.
+	 */
 	wasm_host_random(WASM_PTR(seed), sizeof(seed));
 	add_bootloader_randomness(seed, sizeof(seed));
 	memzero_explicit(seed, sizeof(seed));

@@ -11,7 +11,10 @@
 #include <linux/sched_clock.h>
 #include <linux/timekeeping.h>
 #include <linux/delay.h>
+#include <linux/ptrace.h>
+#include <linux/sched/task_stack.h>
 #include <asm/host.h>
+#include <asm/irq_regs.h>
 
 static u64 timer_deadline = U64_MAX;
 
@@ -60,14 +63,28 @@ static struct clock_event_device wasm_clockevent = {
 	.set_state_oneshot	= wasm_timer_shutdown,
 };
 
-/* Runs the timer interrupt if it is due. Called with interrupts off. */
-void wasm_timer_poll(void)
+/* what the timer interrupt "interrupted" when it is taken in the kernel */
+struct pt_regs wasm_kernel_regs;
+
+/*
+ * Runs the timer interrupt if it is due. Called with interrupts off; @user
+ * says that it is taken at the end of a slice of user code.
+ *
+ * The tick needs the registers of the interrupt: without them it only
+ * moves jiffies, and the timer wheel, the tick of the scheduler and the
+ * accounting of CPU time never run (tick_nohz_handler()).
+ */
+void wasm_timer_poll(bool user)
 {
+	struct pt_regs *old;
+
 	if (timer_deadline == U64_MAX || wasm_clock_ns() < timer_deadline)
 		return;
 	timer_deadline = U64_MAX;
 	irq_enter();
+	old = set_irq_regs(user ? current_pt_regs() : &wasm_kernel_regs);
 	wasm_clockevent.event_handler(&wasm_clockevent);
+	set_irq_regs(old);
 	irq_exit();
 }
 
