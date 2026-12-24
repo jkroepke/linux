@@ -484,11 +484,15 @@ out:
  */
 static int __ref devtmpfsd(void *p)
 {
-	int err = devtmpfs_setup(p);
+	int err;
 
-	complete(&setup_done);
-	if (err)
-		return err;
+	/* the thread of a kernel that started from a snapshot has its mount */
+	if (!arch_kthread_restarted()) {
+		err = devtmpfs_setup(p);
+		complete(&setup_done);
+		if (err)
+			return err;
+	}
 	devtmpfs_work_loop();
 	return 0;
 }
