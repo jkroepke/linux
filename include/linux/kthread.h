@@ -111,6 +111,14 @@ bool kthread_should_park(void);
 bool kthread_should_stop_or_park(void);
 bool kthread_freezable_should_stop(bool *was_frozen);
 void *kthread_func(struct task_struct *k);
+
+/*
+ * An architecture that starts from a snapshot of the memory without the
+ * stacks calls the function of a kernel thread a second time.
+ */
+#ifndef arch_kthread_restarted
+#define arch_kthread_restarted()	false
+#endif
 void *kthread_data(struct task_struct *k);
 void *kthread_probe_data(struct task_struct *k);
 int kthread_park(struct task_struct *k);
