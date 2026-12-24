@@ -13,7 +13,7 @@ obj-$(CONFIG_HVC_WASM) += console.o
 # The vdso is a program for arm64: the same clang with another target, and
 # the ELF linker of LLVM that belongs to wasm-ld
 obj-y += vdso.o
-VDSO_LD := $(patsubst wasm-ld%,ld.lld%,$(LD))
+VDSO_LD := $(subst wasm-ld,ld.lld,$(LD))
 VDSO_CFLAGS := --target=aarch64-linux-gnu -O2 -ffreestanding -fPIC -fno-stack-protector \
 	-fno-asynchronous-unwind-tables -fno-unwind-tables -mgeneral-regs-only -ffixed-x18 -Wall
 VDSO_LDFLAGS := -shared -Bsymbolic --hash-style=both --build-id=none -z max-page-size=4096 \
