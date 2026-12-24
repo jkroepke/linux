@@ -967,7 +967,7 @@ void __init add_bootloader_randomness(const void *buf, size_t len)
 		credit_init_bits(len * 8);
 }
 
-#if IS_ENABLED(CONFIG_VMGENID)
+#if IS_ENABLED(CONFIG_VMGENID) || IS_ENABLED(CONFIG_WASM_SNAPSHOT)
 static BLOCKING_NOTIFIER_HEAD(vmfork_chain);
 
 /*
