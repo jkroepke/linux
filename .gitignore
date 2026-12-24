@@ -198,3 +198,4 @@ sphinx_*/
 !kernel/time/timeconst.bc
 vmlinux.wasm
 vmlinux.wasm.map
+vmlinux.wasm64
