@@ -26,17 +26,9 @@ typedef unsigned short __u16;
 typedef __signed__ int __s32;
 typedef unsigned int __u32;
 
-/*
- * An architecture whose compiler aligns long long differently from the ABI
- * of its user space sets the alignment here.
- */
-#ifndef __kernel_ll_attr
-#define __kernel_ll_attr
-#endif
-
 #ifdef __GNUC__
-__extension__ typedef __signed__ long long __kernel_ll_attr __s64;
-__extension__ typedef unsigned long long __kernel_ll_attr __u64;
+__extension__ typedef __signed__ long long __s64;
+__extension__ typedef unsigned long long __u64;
 #else
 typedef __signed__ long long __s64;
 typedef unsigned long long __u64;
