@@ -5,8 +5,8 @@
  * record, and a frame record above it. After arch/arm64/kernel/signal.c.
  *
  * arm64 has no sa_restorer that every libc sets: a handler returns to
- * __kernel_rt_sigreturn of the vdso. There is no vdso here, so every
- * process gets one page with those two instructions.
+ * __kernel_rt_sigreturn of the vdso. Here it returns to a page of its own
+ * with those two instructions, older than the vdso (kernel/vdso.c).
  */
 
 #include <linux/sched.h>
@@ -69,6 +69,7 @@ static int __init sigpage_init(void)
 	if (!sigpage)
 		return -ENOMEM;
 	memcpy(page_address(sigpage), sigreturn_code, sizeof(sigreturn_code));
+	wasm_vdso_init();
 	return 0;
 }
 arch_initcall(sigpage_init);
@@ -95,6 +96,13 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 		ret = PTR_ERR(vma);
 	else
 		mm->context.sigpage = addr;
+	if (!ret) {
+		addr = wasm_vdso_map(mm);
+		if (IS_ERR_VALUE(addr))
+			ret = addr;
+		else
+			mm->context.vdso = addr;
+	}
 out:
 	mmap_write_unlock(mm);
 	return ret;

@@ -5,6 +5,10 @@
 
 # Options selectable by arch Kconfig
 
+# The architecture has update_vsyscall() without the generic vdso
+config ARCH_HAS_UPDATE_VSYSCALL
+	bool
+
 # Watchdog function for clocksources to detect instabilities
 config CLOCKSOURCE_WATCHDOG
 	bool

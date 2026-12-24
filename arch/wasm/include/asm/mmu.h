@@ -7,6 +7,8 @@ typedef struct {
 	unsigned long	id;
 	/* the page with the return of signal handlers (kernel/signal.c) */
 	unsigned long	sigpage;
+	/* the image of the vdso (kernel/vdso.c) */
+	unsigned long	vdso;
 } mm_context_t;
 
 #endif

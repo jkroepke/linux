@@ -50,7 +50,7 @@ void timekeeper_unlock_irqrestore(unsigned long flags);
 /* NTP specific interface to access the current seconds value */
 long ktime_get_ntp_seconds(unsigned int id);
 
-#ifdef CONFIG_GENERIC_GETTIMEOFDAY
+#if defined(CONFIG_GENERIC_GETTIMEOFDAY) || defined(CONFIG_ARCH_HAS_UPDATE_VSYSCALL)
 
 extern void update_vsyscall(struct timekeeper *tk);
 extern void update_vsyscall_tz(void);
