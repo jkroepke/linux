@@ -5,6 +5,7 @@
 #include <linux/kernel.h>
 #include <linux/console.h>
 #include <linux/memblock.h>
+#include <linux/proc_fs.h>
 #include <linux/initrd.h>
 #include <linux/seq_file.h>
 #include <linux/screen_info.h>
@@ -168,11 +169,24 @@ const struct seq_operations cpuinfo_op = {
 };
 
 /*
- * Without the block layer there is no /sys/block, but programs that list the
- * disks (mongod) expect the directory: a pod has none.
+ * Without the block layer there is no /sys/block and no /proc/diskstats, but
+ * programs that list the disks (mongod, cockroach) expect them. A pod has none,
+ * but cockroach panics if diskstats is empty: show a loop device without a file.
  */
+static int show_heading(struct seq_file *m, void *v)
+{
+	seq_puts(m, m->private);
+	return 0;
+}
+
 static int __init wasm_no_disks_init(void)
 {
+	proc_create_single_data("diskstats", 0444, NULL, show_heading,
+				"   7       0 loop0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+	proc_create_single_data("partitions", 0444, NULL, show_heading,
+				"major minor  #blocks  name\n\n");
+	proc_create_single_data("swaps", 0444, NULL, show_heading,
+				"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
 	return kobject_create_and_add("block", NULL) ? 0 : -ENOMEM;
 }
 fs_initcall(wasm_no_disks_init);

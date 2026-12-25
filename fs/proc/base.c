@@ -3279,6 +3279,19 @@ static int proc_stack_depth(struct seq_file *m, struct pid_namespace *ns,
 }
 #endif /* CONFIG_KSTACK_ERASE_METRICS */
 
+#if defined(CONFIG_WASM) && !defined(CONFIG_CGROUPS)
+/*
+ * The pod has the kernel for itself and there are no cgroups. Programs read
+ * the file without a check, so show what a cgroup namespace of its own shows.
+ */
+static int proc_cgroup_show(struct seq_file *m, struct pid_namespace *ns,
+			    struct pid *pid, struct task_struct *tsk)
+{
+	seq_puts(m, "0::/\n");
+	return 0;
+}
+#endif
+
 /*
  * Thread groups
  */
@@ -3348,7 +3361,7 @@ static const struct pid_entry tgid_base_stuff[] = {
 #ifdef CONFIG_PROC_PID_CPUSET
 	ONE("cpuset",     S_IRUGO, proc_cpuset_show),
 #endif
-#ifdef CONFIG_CGROUPS
+#if defined(CONFIG_CGROUPS) || defined(CONFIG_WASM)
 	ONE("cgroup",  S_IRUGO, proc_cgroup_show),
 #endif
 #ifdef CONFIG_PROC_CPU_RESCTRL
@@ -3703,7 +3716,7 @@ static const struct pid_entry tid_base_stuff[] = {
 #ifdef CONFIG_PROC_PID_CPUSET
 	ONE("cpuset",    S_IRUGO, proc_cpuset_show),
 #endif
-#ifdef CONFIG_CGROUPS
+#if defined(CONFIG_CGROUPS) || defined(CONFIG_WASM)
 	ONE("cgroup",  S_IRUGO, proc_cgroup_show),
 #endif
 #ifdef CONFIG_PROC_CPU_RESCTRL
