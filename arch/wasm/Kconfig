@@ -93,6 +93,12 @@ config WASM_KERNEL_BASE
 	  physical address 0 is address 0, and everything below the end of the
 	  kernel image is reserved.
 
+# The kernel cannot map scattered pages, so this is the limit of vmalloc() too:
+# 32 MiB, the index of an image layer with about 400000 files (fs/tabfs).
+config ARCH_FORCE_MAX_ORDER
+	int
+	default 13
+
 config WASM_SNAPSHOT
 	bool "A snapshot of the running kernel"
 	default y

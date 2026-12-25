@@ -138,6 +138,7 @@ struct tabfs_sb {
 	bool export;			/* option: a sync hands the tree to the host */
 	struct tabfs_layer {
 		void *data;
+		size_t size;
 		const struct tabfs_ent *ents;
 		const char *names;
 		u32 nent;
@@ -1206,7 +1207,8 @@ static int tabfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		}
 		if (size < sizeof(*hdr) + sizeof(struct tabfs_ent))
 			return -EINVAL;
-		l->data = kvmalloc(size, GFP_KERNEL);
+		l->size = size;
+		l->data = alloc_pages_exact(size, GFP_KERNEL | __GFP_NOWARN);
 		sbi->nlayers = n + 1;
 		if (!l->data)
 			return -ENOMEM;
@@ -1301,7 +1303,8 @@ static void tabfs_kill_sb(struct super_block *sb)
 		u32 n;
 
 		for (n = 0; sbi->layers && n < sbi->nlayers; n++)
-			kvfree(sbi->layers[n].data);
+			if (sbi->layers[n].data)
+				free_pages_exact(sbi->layers[n].data, sbi->layers[n].size);
 		kfree(sbi->layers);
 		kfree(sbi);
 	}
