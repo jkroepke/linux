@@ -93,6 +93,7 @@ struct tabfs_seg {
  * tabfs_store / tabfs_load: one page of an inode to and from the store of
  * the host; load returns 0 when the store does not have the page.
  * tabfs_drop: forgets the pages of an inode from page @from on.
+ * These three and tabfs_stores are for a host of before tabfs_put.
  */
 WASM_HOSTDEV(tabfs_index) int wasm_host_tabfs_index(u32 id, u32 layer, wasm_ptr_t buf, u32 len);
 WASM_HOSTDEV(tabfs_read) int wasm_host_tabfs_read(u32 blob, u32 off_lo, u32 off_hi,
@@ -111,10 +112,25 @@ WASM_HOSTDEV(tabfs_drop) void wasm_host_tabfs_drop(u32 ino, u32 from);
 WASM_HOSTDEV(tabfs_stores) int wasm_host_tabfs_stores(u32 ino, wasm_ptr_t pages, u32 n);
 WASM_HOSTDEV(tabfs_export) int wasm_host_tabfs_export(u32 id, wasm_ptr_t buf, u32 len, u32 n);
 
+/*
+ * The same with the mount, for a host that keeps the pages of a mount in a
+ * place of its own (a persistent volume: its file in the storage of the
+ * browser); < 0 when the host does not know the call.
+ * tabfs_put: @n pages of an inode of mount @id.
+ * tabfs_get: fills the pages that the store has, and sets their flag.
+ * tabfs_cut: forgets the pages of an inode from page @from on. @blob and
+ * the offset say where the file had its data at the mount (0: nowhere): a
+ * host that keeps that too knows what is no longer read.
+ */
+WASM_HOSTDEV(tabfs_put) int wasm_host_tabfs_put(u32 id, u32 ino, wasm_ptr_t pages, u32 n);
+WASM_HOSTDEV(tabfs_get) int wasm_host_tabfs_get(u32 id, u32 ino, wasm_ptr_t pages, u32 n);
+WASM_HOSTDEV(tabfs_cut) int wasm_host_tabfs_cut(u32 id, u32 ino, u32 from, u32 blob,
+		u32 off_lo, u32 off_hi);
+
 struct tabfs_page {
 	__le64 addr;
 	__le32 pgoff;
-	__le32 pad;
+	__le32 flag;		/* tabfs_get: 1, the store had the page */
 };
 
 struct tabfs_rec {
@@ -227,32 +243,106 @@ static int tabfs_host_read(u32 blob, u64 off, struct tabfs_seg *segs, u32 n)
 
 /* ---- data ---- */
 
-static int tabfs_fill(struct inode *inode, struct folio *folio)
+/* a host of before tabfs_put, tabfs_get and tabfs_cut: it has one store for all mounts */
+static bool tabfs_old_host;
+
+/* the pages that the store of the host has of an inode: filled, and their bit set in @have */
+static void tabfs_load(struct inode *inode, struct folio **folios, unsigned int n, unsigned long *have)
+{
+	struct tabfs_sb *sbi = inode->i_sb->s_fs_info;
+	struct tabfs_page pages[TABFS_SEGS];
+	unsigned int i;
+
+	bitmap_zero(have, TABFS_SEGS);
+	if (!tabfs_old_host) {
+		for (i = 0; i < n; i++) {
+			pages[i].addr = cpu_to_le64((unsigned long)folio_address(folios[i]));
+			pages[i].pgoff = cpu_to_le32(folios[i]->index);
+			pages[i].flag = 0;
+		}
+		if (wasm_host_tabfs_get(sbi->index, inode->i_ino, WASM_PTR(pages), n) >= 0) {
+			for (i = 0; i < n; i++)
+				if (pages[i].flag)
+					__set_bit(i, have);
+			return;
+		}
+		tabfs_old_host = true;
+	}
+	for (i = 0; i < n; i++)
+		if (wasm_host_tabfs_load(inode->i_ino, folios[i]->index,
+					 WASM_PTR(folio_address(folios[i]))) > 0)
+			__set_bit(i, have);
+}
+
+static void tabfs_forget(struct inode *inode, u32 from)
+{
+	struct tabfs_sb *sbi = inode->i_sb->s_fs_info;
+	struct tabfs_inode *ti = TABFS_I(inode);
+
+	if (!tabfs_old_host &&
+	    wasm_host_tabfs_cut(sbi->index, inode->i_ino, from, ti->blob, (u32)ti->blob_off,
+				(u32)(ti->blob_off >> 32)) >= 0)
+		return;
+	wasm_host_tabfs_drop(inode->i_ino, from);
+}
+
+/*
+ * Fills the pages of a file, which are locked and follow each other: from
+ * the store of the host what was written back, the rest from the blob, a
+ * run of pages per call, and zeroes behind the end.
+ */
+static int tabfs_fill_pages(struct inode *inode, struct folio **folios, unsigned int n)
 {
 	struct tabfs_inode *ti = TABFS_I(inode);
-	void *addr = folio_address(folio);
-	loff_t pos = folio_pos(folio);
-	size_t n = 0;
+	struct tabfs_seg segs[TABFS_SEGS];
+	DECLARE_BITMAP(have, TABFS_SEGS);
+	unsigned int nsegs = 0, i;
+	loff_t start = 0;
+	int err = 0;
 
-	if (ti->stored && wasm_host_tabfs_load(inode->i_ino, folio->index, WASM_PTR(addr)) > 0)
-		goto done;
-	if (pos < ti->backed) {
-		struct tabfs_seg seg;
-		int err;
+	if (ti->stored)
+		tabfs_load(inode, folios, n, have);
+	else
+		bitmap_zero(have, TABFS_SEGS);
+	for (i = 0; i <= n; i++) {
+		size_t len = 0;
 
-		n = min_t(u64, PAGE_SIZE, ti->backed - pos);
-		seg.addr = cpu_to_le64((unsigned long)addr);
-		seg.len = cpu_to_le32(n);
-		seg.pad = 0;
-		err = tabfs_host_read(ti->blob, ti->blob_off + pos, &seg, 1);
-		if (err)
-			return err;
+		if (i < n && !test_bit(i, have)) {
+			void *addr = folio_address(folios[i]);
+			loff_t pos = folio_pos(folios[i]);
+
+			if (pos < ti->backed)
+				len = min_t(u64, PAGE_SIZE, ti->backed - pos);
+			if (len < PAGE_SIZE)
+				memset(addr + len, 0, PAGE_SIZE - len);
+			if (len) {
+				if (!nsegs)
+					start = pos;
+				segs[nsegs].addr = cpu_to_le64((unsigned long)addr);
+				segs[nsegs].len = cpu_to_le32(len);
+				segs[nsegs].pad = 0;
+				nsegs++;
+			}
+		}
+		/* the run ends at a page that the blob does not have, or at the end of the file */
+		if (nsegs && len < PAGE_SIZE) {
+			int e = tabfs_host_read(ti->blob, ti->blob_off + start, segs, nsegs);
+
+			if (e)
+				err = e;
+			nsegs = 0;
+		}
 	}
-	if (n < PAGE_SIZE)
-		memset(addr + n, 0, PAGE_SIZE - n);
-done:
-	folio_mark_uptodate(folio);
-	return 0;
+	return err;
+}
+
+static int tabfs_fill(struct inode *inode, struct folio *folio)
+{
+	int err = tabfs_fill_pages(inode, &folio, 1);
+
+	if (!err)
+		folio_mark_uptodate(folio);
+	return err;
 }
 
 static int tabfs_read_folio(struct file *file, struct folio *folio)
@@ -266,44 +356,18 @@ static int tabfs_read_folio(struct file *file, struct folio *folio)
 static void tabfs_readahead(struct readahead_control *rac)
 {
 	struct inode *inode = rac->mapping->host;
-	struct tabfs_inode *ti = TABFS_I(inode);
 	struct folio *folio;
 
-	if (ti->stored) {
-		while ((folio = readahead_folio(rac))) {
-			tabfs_fill(inode, folio);
-			folio_unlock(folio);
-		}
-		return;
-	}
 	for (;;) {
 		struct folio *batch[TABFS_SEGS];
-		struct tabfs_seg segs[TABFS_SEGS];
-		unsigned int n = 0, nsegs = 0, i;
-		loff_t start = 0;
-		int err = 0;
+		unsigned int n = 0, i;
+		int err;
 
-		while (n < TABFS_SEGS && (folio = readahead_folio(rac))) {
-			void *addr = folio_address(folio);
-			loff_t pos = folio_pos(folio);
-			size_t len = pos < ti->backed ? min_t(u64, PAGE_SIZE, ti->backed - pos) : 0;
-
-			if (len < PAGE_SIZE)
-				memset(addr + len, 0, PAGE_SIZE - len);
-			if (len) {
-				if (!nsegs)
-					start = pos;
-				segs[nsegs].addr = cpu_to_le64((unsigned long)addr);
-				segs[nsegs].len = cpu_to_le32(len);
-				segs[nsegs].pad = 0;
-				nsegs++;
-			}
+		while (n < TABFS_SEGS && (folio = readahead_folio(rac)))
 			batch[n++] = folio;
-		}
 		if (!n)
 			break;
-		if (nsegs)
-			err = tabfs_host_read(ti->blob, ti->blob_off + start, segs, nsegs);
+		err = tabfs_fill_pages(inode, batch, n);
 		for (i = 0; i < n; i++) {
 			if (!err)
 				folio_mark_uptodate(batch[i]);
@@ -363,6 +427,7 @@ static int tabfs_write_end(const struct kiocb *iocb, struct address_space *mappi
 static int tabfs_writepages(struct address_space *mapping, struct writeback_control *wbc)
 {
 	struct inode *inode = mapping->host;
+	struct tabfs_sb *sbi = inode->i_sb->s_fs_info;
 	struct folio *folio = NULL;
 	int err = 0;
 
@@ -377,12 +442,16 @@ static int tabfs_writepages(struct address_space *mapping, struct writeback_cont
 			TABFS_I(inode)->stored = true;
 			pages[n].addr = cpu_to_le64((unsigned long)folio_address(folio));
 			pages[n].pgoff = cpu_to_le32(folio->index);
-			pages[n].pad = 0;
+			pages[n].flag = 0;
 			folio_start_writeback(folio);
 			batch[n++] = folio;
 		}
 		if (n == TABFS_SEGS || (!folio && n)) {
-			if (wasm_host_tabfs_stores(inode->i_ino, WASM_PTR(pages), n) < 0)
+			if (!tabfs_old_host &&
+			    wasm_host_tabfs_put(sbi->index, inode->i_ino, WASM_PTR(pages), n) < 0)
+				tabfs_old_host = true;
+			if (tabfs_old_host &&
+			    wasm_host_tabfs_stores(inode->i_ino, WASM_PTR(pages), n) < 0)
 				for (i = 0; i < n; i++)
 					wasm_host_tabfs_store(inode->i_ino, le32_to_cpu(pages[i].pgoff),
 							      (wasm_ptr_t)le64_to_cpu(pages[i].addr));
@@ -457,7 +526,7 @@ static void tabfs_set_size(struct inode *inode, loff_t size)
 		if (ti->backed > size)
 			ti->backed = size;
 		if (ti->stored)
-			wasm_host_tabfs_drop(inode->i_ino, DIV_ROUND_UP(size, PAGE_SIZE));
+			tabfs_forget(inode, DIV_ROUND_UP(size, PAGE_SIZE));
 	}
 	atomic64_add(size - old, &sbi->bytes);
 }
@@ -947,8 +1016,12 @@ static void tabfs_evict_inode(struct inode *inode)
 
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
-	if (ti->stored)
-		wasm_host_tabfs_drop(inode->i_ino, 0);
+	/*
+	 * Also for a file of a volume that was never written: the host keeps
+	 * what the blob has of it for as long as it can be read.
+	 */
+	if (ti->stored || (sbi->export && ti->blob))
+		tabfs_forget(inode, 0);
 	if (S_ISREG(inode->i_mode) && !inode->i_nlink)
 		atomic64_sub(inode->i_size, &sbi->bytes);
 	if (ti->link)
