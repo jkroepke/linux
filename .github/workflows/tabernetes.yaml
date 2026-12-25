@@ -70,8 +70,8 @@ jobs:
           echo "${TAG#v}" > kernel/licenses/linux-version.txt
           mkdir release
           tar -czf release/kernel.tar.gz --owner 0 --group 0 -C kernel .
-          cp debug/config release/
-          (cd release && sha256sum kernel.tar.gz config > SHA256SUMS && cat SHA256SUMS)
+          cp debug/config debug/config-node release/
+          (cd release && sha256sum kernel.tar.gz config config-node > SHA256SUMS && cat SHA256SUMS)
 
       - name: Attest
         if: steps.version.outputs.build == 'true' && github.event_name != 'pull_request'
@@ -87,7 +87,7 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<NOTES
           Linux $(make -s kernelversion) for the pods of [tabernetes](https://github.com/jkroepke/tabernetes).
 
-          \`kernel.tar.gz\` holds \`vmlinux.wasm\` and its license, GPL-2.0 with the Linux syscall note. The complete source, with the configuration and the build scripts (\`tabernetes/\`), is this tag: the source archives below. \`config\` belongs to the same build.
+          \`kernel.tar.gz\` holds \`vmlinux.wasm\`, the kernel for a Kubernetes node (\`node/vmlinux.wasm\`) and the license, GPL-2.0 with the Linux syscall note. The complete source, with the configuration and the build scripts (\`tabernetes/\`), is this tag: the source archives below. \`config\` and \`config-node\` belong to the same build.
           NOTES
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" \
             --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/out/release/*
