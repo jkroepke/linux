@@ -17,9 +17,12 @@ static inline int arch_futex_atomic_op_inuser(int op, u32 oparg, int *oval,
 
 	if (!access_ok(uaddr, sizeof(u32)) || ((unsigned long)uaddr & 3))
 		return -EFAULT;
+	wasm_uaccess_begin();
 	p = wasm_user_ptr((unsigned long)uaddr, true);
-	if (!p)
+	if (!p) {
+		wasm_uaccess_end();
 		return -EFAULT;
+	}
 again:
 	oldval = READ_ONCE(*p);
 
@@ -40,14 +43,16 @@ again:
 		newval = oldval ^ oparg;
 		break;
 	default:
+		wasm_uaccess_end();
 		return -ENOSYS;
 	}
-	if (IS_ENABLED(CONFIG_WASM_USER_CPUS)) {
+	if ((IS_ENABLED(CONFIG_WASM_USER_CPUS) || IS_ENABLED(CONFIG_SMP))) {
 		if (__sync_val_compare_and_swap(p, oldval, newval) != oldval)
 			goto again;
 	} else {
 		*p = newval;
 	}
+	wasm_uaccess_end();
 	*oval = oldval;
 	return 0;
 }
@@ -59,16 +64,21 @@ static inline int futex_atomic_cmpxchg_inatomic(u32 *uval, u32 __user *uaddr,
 
 	if (!access_ok(uaddr, sizeof(u32)) || ((unsigned long)uaddr & 3))
 		return -EFAULT;
+	wasm_uaccess_begin();
 	p = wasm_user_ptr((unsigned long)uaddr, true);
-	if (!p)
+	if (!p) {
+		wasm_uaccess_end();
 		return -EFAULT;
-	if (IS_ENABLED(CONFIG_WASM_USER_CPUS)) {
+	}
+	if ((IS_ENABLED(CONFIG_WASM_USER_CPUS) || IS_ENABLED(CONFIG_SMP))) {
 		*uval = __sync_val_compare_and_swap(p, oldval, newval);
+		wasm_uaccess_end();
 		return 0;
 	}
 	*uval = *p;
 	if (*p == oldval)
 		*p = newval;
+	wasm_uaccess_end();
 	return 0;
 }
 

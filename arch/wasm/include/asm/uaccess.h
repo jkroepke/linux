@@ -28,6 +28,25 @@ long strnlen_user(const char __user *src, long n);
 void *wasm_user_ptr(unsigned long addr, bool write);
 
 
+/*
+ * A CPU that takes away an entry of a page table waits until no other CPU is
+ * between these two (mm/tlb.c): the page behind the pointer stays until then.
+ */
+#ifdef CONFIG_SMP
+#include <asm/pcpu.h>
+static __always_inline void wasm_uaccess_begin(void)
+{
+	__atomic_store_n(&wasm_pcpu()->uaccess, 1, __ATOMIC_SEQ_CST);
+}
+static __always_inline void wasm_uaccess_end(void)
+{
+	__atomic_store_n(&wasm_pcpu()->uaccess, 0, __ATOMIC_SEQ_CST);
+}
+#else
+static inline void wasm_uaccess_begin(void) { }
+static inline void wasm_uaccess_end(void) { }
+#endif
+
 #define __get_user_fn(sz, u, k)	wasm_get_user_fn(sz, u, k)
 #define __put_user_fn(sz, u, k)	wasm_put_user_fn(sz, u, k)
 
@@ -36,16 +55,21 @@ static inline int wasm_get_user_fn(size_t size, const void __user *from, void *t
 	unsigned long addr = (unsigned long)from;
 
 	if (likely((addr & (size - 1)) == 0)) {
-		void *p = wasm_user_ptr(addr, false);
+		void *p;
 
-		if (unlikely(!p))
+		wasm_uaccess_begin();
+		p = wasm_user_ptr(addr, false);
+		if (unlikely(!p)) {
+			wasm_uaccess_end();
 			return -EFAULT;
-		switch (size) {
-		case 1: *(u8 *)to = *(u8 *)p; return 0;
-		case 2: *(u16 *)to = *(u16 *)p; return 0;
-		case 4: *(u32 *)to = *(u32 *)p; return 0;
-		case 8: *(u64 *)to = *(u64 *)p; return 0;
 		}
+		switch (size) {
+		case 1: *(u8 *)to = *(u8 *)p; wasm_uaccess_end(); return 0;
+		case 2: *(u16 *)to = *(u16 *)p; wasm_uaccess_end(); return 0;
+		case 4: *(u32 *)to = *(u32 *)p; wasm_uaccess_end(); return 0;
+		case 8: *(u64 *)to = *(u64 *)p; wasm_uaccess_end(); return 0;
+		}
+		wasm_uaccess_end();
 	}
 	return raw_copy_from_user(to, from, size) ? -EFAULT : 0;
 }

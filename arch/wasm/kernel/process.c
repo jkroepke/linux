@@ -23,8 +23,12 @@
 #include <asm/traps.h>
 #include <asm/usercpu.h>
 
+#ifdef CONFIG_SMP
+#define wasm_last_task	(wasm_pcpu()->last_task)
+#else
 struct task_struct *wasm_current = &init_task;
 static struct task_struct *wasm_last_task;
+#endif
 
 unsigned long wasm_boot_stack(void);
 unsigned long wasm_switch_prepare(struct task_struct *prev, unsigned long sp,
@@ -44,6 +48,15 @@ unsigned long wasm_switch_prepare(struct task_struct *prev, unsigned long sp,
 	prev->thread.sp = sp;
 	wasm_last_task = prev;
 	wasm_current = next;
+#ifdef CONFIG_SMP
+	if (next->thread.stack_cpu != smp_processor_id()) {
+		/* no stack here, or an old one that it has left */
+		wasm_host_task_free(WASM_PTR(next));
+		if (next->thread.stack_cpu >= 0)
+			next->thread.sp = (unsigned long)task_pt_regs(next) & ~15UL;
+		next->thread.stack_cpu = smp_processor_id();
+	}
+#endif
 	return next->thread.sp;
 }
 
@@ -86,6 +99,11 @@ __visible void wasm_task_entry(void)
 		wasm_user_loop();
 	}
 	schedule_tail(wasm_last_task);
+#ifdef CONFIG_SMP
+	/* it may come here again on another CPU */
+	current->set_child_tid = NULL;
+	WRITE_ONCE(current->thread.movable, false);
+#endif
 	if (fn) {
 		current->thread.kthread_fn = NULL;
 		fn(current->thread.kthread_arg);
@@ -98,6 +116,10 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 {
 	struct pt_regs *regs = task_pt_regs(p);
 
+#ifdef CONFIG_SMP
+	p->thread.stack_cpu = -1;
+	p->thread.movable = false;
+#endif
 	/* the stack is empty: the task starts in wasm_task_entry() */
 	p->thread.sp = (unsigned long)regs & ~15UL;
 
@@ -139,7 +161,11 @@ void arch_cpu_idle(void)
 {
 	s64 ms = wasm_timer_sleep_ms();
 
+#ifdef CONFIG_SMP
+	if (!*wasm_pcpu()->pending && ms != 0)
+#else
 	if (!wasm_irq_pending && !wasm_user_done() && ms != 0)
+#endif
 		wasm_host_idle(ms);
 	wasm_timer_poll(false);
 	wasm_do_irqs();
@@ -147,6 +173,11 @@ void arch_cpu_idle(void)
 
 void wasm_cpu_relax(void)
 {
+#ifdef CONFIG_SMP
+	/* the CPU that this one waits for may wait for the host */
+	if (!smp_processor_id() && READ_ONCE(wasm_host_calls))
+		wasm_host_serve();
+#endif
 	/* a loop that waits for jiffies or for a device must see them move */
 	if (!irqs_disabled()) {
 		unsigned long flags;

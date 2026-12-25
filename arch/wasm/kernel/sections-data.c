@@ -40,8 +40,10 @@ NOWHERE(_edata);
 NOWHERE(__bss_start);
 NOWHERE(__bss_stop);
 NOWHERE(_end);
+#ifndef CONFIG_SMP
 NOWHERE(__per_cpu_start);
 NOWHERE(__per_cpu_end);
+#endif
 NOWHERE(__start_init_stack);
 NOWHERE(__end_init_stack);
 

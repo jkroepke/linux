@@ -3030,6 +3030,9 @@ static int affine_move_task(struct rq *rq, struct task_struct *p, struct rq_flag
 	 * current or previous affinity mask)
 	 */
 	if (cpumask_test_cpu(task_cpu(p), &p->cpus_mask) ||
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+	    !wasm_task_movable(p) ||
+#endif
 	    (task_current_donor(rq, p) && !task_current(rq, p))) {
 		struct task_struct *push_task = NULL;
 
@@ -3687,6 +3690,11 @@ int select_task_rq(struct task_struct *p, int cpu, int *wake_flags)
 {
 	lockdep_assert_held(&p->pi_lock);
 
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+	/* its stack belongs to the CPU */
+	if (!wasm_task_movable(p))
+		return task_cpu(p);
+#endif
 	if (p->nr_cpus_allowed > 1 && !is_migration_disabled(p)) {
 		cpu = p->sched_class->select_task_rq(p, cpu, *wake_flags);
 		*wake_flags |= WF_RQ_SELECTED;
@@ -5724,6 +5732,8 @@ void sched_exec(void)
 	struct migration_arg arg;
 	int dest_cpu;
 
+	if (IS_ENABLED(CONFIG_WASM))
+		return;
 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
 		dest_cpu = p->sched_class->select_task_rq(p, task_cpu(p), WF_EXEC);
 		if (dest_cpu == smp_processor_id())

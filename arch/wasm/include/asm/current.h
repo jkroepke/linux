@@ -4,8 +4,14 @@
 
 #ifndef __ASSEMBLER__
 struct task_struct;
+#ifdef CONFIG_SMP
+#include <asm/pcpu.h>
+#define current	(wasm_pcpu()->current_task)
+#define wasm_current	current
+#else
 extern struct task_struct *wasm_current;
 #define current	wasm_current
+#endif
 #endif
 
 #endif

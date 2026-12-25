@@ -23,6 +23,10 @@ if grep -q '^CONFIG_WASM_SNAPSHOT=y' include/config/auto.conf; then
 	snapshot=--export=wasm_resume
 fi
 
+if grep -q "^CONFIG_SMP=y" include/config/auto.conf; then
+	snapshot="${snapshot} --export=wasm_secondary --export=wasm_cpu0 --export=wasm_host_calls"
+fi
+
 libs=
 for lib in ${KBUILD_VMLINUX_LIBS}; do
 	libs="${libs} ${lib}"

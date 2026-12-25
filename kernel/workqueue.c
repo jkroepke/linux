@@ -3687,8 +3687,17 @@ sleep:
 	 */
 	worker_enter_idle(worker);
 	__set_current_state(TASK_IDLE);
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+	/* it may be bound to a CPU now that comes up: it starts again there */
+	current->thread.kthread_fn = kthread_go_on;
+	WRITE_ONCE(current->thread.movable, true);
+#endif
 	raw_spin_unlock_irq(&pool->lock);
 	schedule();
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+	WRITE_ONCE(current->thread.movable, false);
+	current->thread.kthread_fn = NULL;
+#endif
 	goto woke_up;
 }
 

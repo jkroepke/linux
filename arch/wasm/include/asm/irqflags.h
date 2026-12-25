@@ -12,8 +12,16 @@
  * interrupts are enabled, the clock and the pending interrupts are looked at
  * there, which is where a CPU would take an interrupt that came meanwhile.
  */
+#ifdef CONFIG_SMP
+#include <asm/pcpu.h>
+#define wasm_irq_enabled	(wasm_pcpu()->irq_enabled)
+#define wasm_irq_count		(wasm_pcpu()->irq_count)
+#define wasm_ipi_waits()	(*(volatile unsigned int *)wasm_pcpu()->pending)
+#else
 extern unsigned long wasm_irq_enabled;
 extern unsigned long wasm_irq_count;
+#define wasm_ipi_waits()	0
+#endif
 void wasm_irq_poll(void);
 
 #define WASM_IRQ_POLL	256
@@ -26,7 +34,7 @@ static inline unsigned long arch_local_save_flags(void)
 static inline void arch_local_irq_enable(void)
 {
 	wasm_irq_enabled = 1;
-	if (__builtin_expect(++wasm_irq_count >= WASM_IRQ_POLL, 0))
+	if (__builtin_expect(++wasm_irq_count >= WASM_IRQ_POLL || wasm_ipi_waits(), 0))
 		wasm_irq_poll();
 }
 

@@ -11163,6 +11163,11 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	if (lb_throttled_hierarchy(p, env->dst_cpu))
 		return 0;
 
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+	if (!wasm_task_movable(p))
+		return 0;
+#endif
+
 	/*
 	 * We want to prioritize the migration of eligible tasks.
 	 * For ineligible tasks we soft-limit them and only allow

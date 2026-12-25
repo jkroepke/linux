@@ -31,6 +31,12 @@ struct thread_struct {
 	/* of the last fault, for the signal frame */
 	unsigned long	fault_address;
 	unsigned long	fault_code;
+#ifdef CONFIG_SMP
+	/* the CPU that has the stack of the engine, -1: none */
+	int		stack_cpu;
+	/* another CPU may go on with kthread_fn, or with user code, on a new stack */
+	bool		movable;
+#endif
 #ifdef CONFIG_WASM_USER_CPUS
 	/* instructions of user code between two entries of the kernel (average) */
 	u32		run_avg;
@@ -40,6 +46,9 @@ struct thread_struct {
 };
 
 #define INIT_THREAD { }
+#ifdef CONFIG_SMP
+#define wasm_task_movable(p)	((p)->thread.stack_cpu < 0 || READ_ONCE((p)->thread.movable))
+#endif
 
 #define arch_kthread_restarted()	(current->thread.restarted)
 

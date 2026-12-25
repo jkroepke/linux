@@ -30,7 +30,9 @@
 /* the host gets a turn of its event loop this often while user code runs */
 #define WASM_YIELD_NS		(5 * NSEC_PER_MSEC)
 
+#ifndef CONFIG_SMP
 struct a64_info *wasm_cpu_info;
+#endif
 unsigned long wasm_elf_hwcap, wasm_elf_hwcap2;
 
 /* ESR_ELx of arm64, for the signal frame: what a handler may look at */
@@ -146,7 +148,11 @@ trace_exit:
 /* The clock, the interrupts and the host: at the end of a slice */
 static void slice_end(void)
 {
+#ifdef CONFIG_SMP
+#define last_yield	(wasm_pcpu()->last_yield)
+#else
 	static u64 last_yield;
+#endif
 	u64 now;
 
 	local_irq_disable();
@@ -184,7 +190,15 @@ void wasm_user_loop(void)
 
 		while ((flags = read_thread_flags()) & _TIF_WORK_MASK) {
 			if (flags & _TIF_NEED_RESCHED) {
+#ifdef CONFIG_SMP
+				/* nothing of the task is on this stack */
+				current->thread.kthread_fn = NULL;
+				WRITE_ONCE(current->thread.movable, true);
 				schedule();
+				WRITE_ONCE(current->thread.movable, false);
+#else
+				schedule();
+#endif
 				/* others ran: the slice starts again */
 				slice_start = info->icount;
 				used = 0;

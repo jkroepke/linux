@@ -16,7 +16,12 @@
 #include <asm/host.h>
 #include <asm/irq_regs.h>
 
+#ifdef CONFIG_SMP
+#include <asm/pcpu.h>
+#define timer_deadline	(wasm_pcpu()->deadline)
+#else
 static u64 timer_deadline = U64_MAX;
+#endif
 
 u64 wasm_clock_ns(void)
 {
@@ -54,7 +59,13 @@ static int wasm_timer_shutdown(struct clock_event_device *evt)
 	return 0;
 }
 
+#ifdef CONFIG_SMP
+static struct clock_event_device wasm_clockevents[NR_CPUS];
+#define wasm_clockevent	wasm_clockevents[smp_processor_id()]
+static const struct clock_event_device wasm_clockevent_template = {
+#else
 static struct clock_event_device wasm_clockevent = {
+#endif
 	.name			= "host",
 	.features		= CLOCK_EVT_FEAT_ONESHOT,
 	.rating			= 300,
@@ -106,12 +117,20 @@ void read_persistent_clock64(struct timespec64 *ts)
 	*ts = ns_to_timespec64((u64)(wasm_host_realtime() * 1e6));
 }
 
+void wasm_timer_start(void)
+{
+#ifdef CONFIG_SMP
+	wasm_clockevent = wasm_clockevent_template;
+#endif
+	wasm_clockevent.cpumask = cpumask_of(smp_processor_id());
+	clockevents_config_and_register(&wasm_clockevent, NSEC_PER_SEC,
+					1000, 0x7fffffff);
+}
+
 void __init time_init(void)
 {
 	clocksource_register_hz(&wasm_clocksource, NSEC_PER_SEC);
-	wasm_clockevent.cpumask = cpumask_of(0);
-	clockevents_config_and_register(&wasm_clockevent, NSEC_PER_SEC,
-					1000, 0x7fffffff);
+	wasm_timer_start();
 }
 
 void calibrate_delay(void)

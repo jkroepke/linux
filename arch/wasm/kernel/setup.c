@@ -24,6 +24,8 @@
 #include <asm/hwcap.h>
 #include <asm/usercpu.h>
 
+void wasm_smp_init(void);
+
 /* set by wasm-ld: the end of the image with its bss and its first stack */
 extern char __heap_base[];
 
@@ -97,6 +99,9 @@ void __init setup_arch(char **cmdline_p)
 	max_low_pfn = max_pfn = boot_ram_size >> PAGE_SHIFT;
 	paging_init();
 	wasm_cpu_init();
+#ifdef CONFIG_SMP
+	wasm_smp_init();
+#endif
 
 	/*
 	 * Else the first getrandom() collects timer jitter: one bit per
@@ -149,7 +154,7 @@ static int show_cpuinfo(struct seq_file *m, void *v)
 
 static void *c_start(struct seq_file *m, loff_t *pos)
 {
-	return *pos < wasm_nr_cpus ? (void *)(unsigned long)(*pos + 1) : NULL;
+	return *pos < num_online_cpus() * wasm_nr_cpus ? (void *)(unsigned long)(*pos + 1) : NULL;
 }
 
 static void *c_next(struct seq_file *m, void *v, loff_t *pos)

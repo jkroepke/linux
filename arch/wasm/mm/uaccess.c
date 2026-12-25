@@ -49,8 +49,12 @@ static void *user_page(unsigned long addr, bool write)
 		}
 		if (pagefault_disabled())
 			return NULL;
-		if (wasm_fault(addr, write ? A64_WRITE : A64_READ, NULL, &si_code))
+		wasm_uaccess_end();
+		if (wasm_fault(addr, write ? A64_WRITE : A64_READ, NULL, &si_code)) {
+			wasm_uaccess_begin();
 			return NULL;
+		}
+		wasm_uaccess_begin();
 	}
 }
 
@@ -67,11 +71,14 @@ unsigned long raw_copy_from_user(void *to, const void __user *from,
 
 	while (n) {
 		unsigned long chunk = min(n, PAGE_SIZE - (addr & ~PAGE_MASK));
-		void *p = user_page(addr, false);
+		void *p = (wasm_uaccess_begin(), user_page(addr, false));
 
-		if (unlikely(!p))
+		if (unlikely(!p)) {
+			wasm_uaccess_end();
 			break;
+		}
 		memcpy(to, p, chunk);
+		wasm_uaccess_end();
 		to += chunk;
 		addr += chunk;
 		n -= chunk;
@@ -87,11 +94,14 @@ unsigned long raw_copy_to_user(void __user *to, const void *from,
 
 	while (n) {
 		unsigned long chunk = min(n, PAGE_SIZE - (addr & ~PAGE_MASK));
-		void *p = user_page(addr, true);
+		void *p = (wasm_uaccess_begin(), user_page(addr, true));
 
-		if (unlikely(!p))
+		if (unlikely(!p)) {
+			wasm_uaccess_end();
 			break;
+		}
 		memcpy(p, from, chunk);
+		wasm_uaccess_end();
 		from += chunk;
 		addr += chunk;
 		n -= chunk;
@@ -106,11 +116,14 @@ unsigned long __clear_user(void __user *to, unsigned long n)
 
 	while (n) {
 		unsigned long chunk = min(n, PAGE_SIZE - (addr & ~PAGE_MASK));
-		void *p = user_page(addr, true);
+		void *p = (wasm_uaccess_begin(), user_page(addr, true));
 
-		if (unlikely(!p))
+		if (unlikely(!p)) {
+			wasm_uaccess_end();
 			break;
+		}
 		memset(p, 0, chunk);
+		wasm_uaccess_end();
 		addr += chunk;
 		n -= chunk;
 	}
@@ -128,13 +141,16 @@ long strncpy_from_user(char *dst, const char __user *src, long count)
 	while (done < count) {
 		unsigned long chunk = min_t(unsigned long, count - done,
 					    PAGE_SIZE - (addr & ~PAGE_MASK));
-		const char *p = user_page(addr, false);
+		const char *p = (wasm_uaccess_begin(), user_page(addr, false));
 		unsigned long len;
 
-		if (unlikely(!p))
+		if (unlikely(!p)) {
+			wasm_uaccess_end();
 			return -EFAULT;
+		}
 		len = strnlen(p, chunk);
 		memcpy(dst + done, p, len);
+		wasm_uaccess_end();
 		done += len;
 		if (len < chunk) {
 			dst[done] = 0;
@@ -157,12 +173,15 @@ long strnlen_user(const char __user *src, long n)
 	while (done < n) {
 		unsigned long chunk = min_t(unsigned long, n - done,
 					    PAGE_SIZE - (addr & ~PAGE_MASK));
-		const char *p = user_page(addr, false);
+		const char *p = (wasm_uaccess_begin(), user_page(addr, false));
 		unsigned long len;
 
-		if (unlikely(!p))
+		if (unlikely(!p)) {
+			wasm_uaccess_end();
 			return 0;
+		}
 		len = strnlen(p, chunk);
+		wasm_uaccess_end();
 		done += len;
 		if (len < chunk)
 			return done + 1;

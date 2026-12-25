@@ -26,8 +26,26 @@
 
 static unsigned long asid_generation = 1UL << ASID_BITS;
 static unsigned long asid_next = 1;
+#ifdef CONFIG_SMP
+static DEFINE_SPINLOCK(asid_lock);
+#define loaded_mm	(wasm_pcpu()->loaded_mm)
+#define loaded_id	(wasm_pcpu()->loaded_id)
+
+/* No CPU uses an entry any more that was taken away (asm/uaccess.h) */
+static void wait_uaccess(void)
+{
+	int cpu;
+
+	for_each_online_cpu(cpu)
+		if (cpu != smp_processor_id())
+			while (__atomic_load_n(&wasm_pcpus[cpu].uaccess, __ATOMIC_SEQ_CST))
+				;
+}
+#else
 static struct mm_struct *loaded_mm;
 static unsigned long loaded_id;
+static inline void wait_uaccess(void) { }
+#endif
 
 static unsigned long new_asid(void)
 {
@@ -46,8 +64,17 @@ void wasm_mm_load(struct mm_struct *mm)
 
 	if (likely(mm == loaded_mm && id == loaded_id))
 		return;
-	if (unlikely((id ^ asid_generation) >> ASID_BITS))
+	if (unlikely((id ^ asid_generation) >> ASID_BITS)) {
+#ifdef CONFIG_SMP
+		spin_lock(&asid_lock);
+		id = mm->context.id;
+		if ((id ^ asid_generation) >> ASID_BITS)
+			mm->context.id = id = new_asid();
+		spin_unlock(&asid_lock);
+#else
 		mm->context.id = id = new_asid();
+#endif
+	}
 	loaded_mm = mm;
 	loaded_id = id;
 	a64_set_space(__pa(mm->pgd), id & ASID_MASK);
@@ -84,6 +111,7 @@ static inline bool mm_asid(struct mm_struct *mm, u32 *asid)
 void flush_tlb_all(void)
 {
 	a64_flush_all();
+	wait_uaccess();
 }
 
 void flush_tlb_mm(struct mm_struct *mm)
@@ -92,6 +120,7 @@ void flush_tlb_mm(struct mm_struct *mm)
 
 	if (mm_asid(mm, &asid))
 		a64_flush_asid(asid);
+	wait_uaccess();
 }
 
 void wasm_flush_range(struct mm_struct *mm, unsigned long start, unsigned long end)
@@ -100,6 +129,7 @@ void wasm_flush_range(struct mm_struct *mm, unsigned long start, unsigned long e
 
 	if (mm_asid(mm, &asid))
 		a64_flush_range(asid, start, end);
+	wait_uaccess();
 }
 
 void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)

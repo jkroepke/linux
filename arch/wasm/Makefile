@@ -15,7 +15,7 @@ UTS_MACHINE := aarch64
 KBUILD_CFLAGS += '-D__builtin_return_address(x)=((void*)0)'
 KBUILD_CFLAGS += '-D__builtin_frame_address(x)=((void*)0)'
 KBUILD_CFLAGS += -fno-builtin -fvisibility=default
-KBUILD_CFLAGS += $(if $(CONFIG_WASM_USER_CPUS),-matomics,-mno-atomics) -mbulk-memory -mmutable-globals -msign-ext -mnontrapping-fptoint
+KBUILD_CFLAGS += $(if $(CONFIG_WASM_USER_CPUS)$(CONFIG_SMP),-matomics,-mno-atomics) -mbulk-memory -mmutable-globals -msign-ext -mnontrapping-fptoint
 KBUILD_CFLAGS += -mno-multivalue -mno-reference-types -mno-simd128 -mno-exception-handling -mno-tail-call
 KBUILD_AFLAGS += -mbulk-memory
 

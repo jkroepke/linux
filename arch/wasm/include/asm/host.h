@@ -63,11 +63,23 @@ unsigned long wasm_get_sp(void);
 
 /* kernel/time.c */
 u64 wasm_clock_ns(void);
+void wasm_timer_start(void);
 void wasm_timer_poll(bool user);
 s64 wasm_timer_sleep_ms(void);
 
 /* kernel/irq.c */
+#ifdef CONFIG_SMP
+/* a word per CPU, 64 bytes apart */
+extern u32 wasm_irq_pending[];
+#define WASM_PENDING(cpu)	(&wasm_irq_pending[(cpu) * 16])
+/* the host starts CPU @cpu: it calls the export wasm_secondary() there */
+WASM_HOST(cpu_start) void wasm_host_cpu_start(u32 cpu);
+/* CPU 0: runs the calls of the host that other CPUs wait for */
+WASM_HOST(serve) void wasm_host_serve(void);
+extern u32 wasm_host_calls;
+#else
 extern unsigned long wasm_irq_pending;
+#endif
 void wasm_do_irqs(void);
 
 /* kernel/traps.c */

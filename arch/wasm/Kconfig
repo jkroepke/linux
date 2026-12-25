@@ -72,8 +72,15 @@ config HZ
 	int
 	default 100
 
+config SMP
+	bool "Several CPUs"
+	depends on !WASM_USER_CPUS
+	select GENERIC_SMP_IDLE_THREAD
+	select ARCH_USE_QUEUED_RWLOCKS
+
 config NR_CPUS
 	int
+	default 4 if SMP
 	default 1
 
 config ARCH_HAS_CACHE_LINE_SIZE
@@ -93,7 +100,7 @@ config WASM_USER_CPUS
 
 config WASM_KERNEL_BASE
 	hex "Address of the kernel image in the linear memory"
-	default 0x04000000 if WASM_USER_CPUS
+	default 0x04000000 if WASM_USER_CPUS || SMP
 	default 0x01000000
 	help
 	  The CPU emulator has its statics, tables and caches at the start of

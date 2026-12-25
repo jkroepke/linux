@@ -34,3 +34,4 @@ $(obj)/vdso.o: $(obj)/vdso-image.h
 targets += vdso.so vdso-image.h
 clean-files += vdso.so.o
 obj-$(CONFIG_WASM_USER_CPUS) += usercpu.o
+obj-$(CONFIG_SMP) += smp.o

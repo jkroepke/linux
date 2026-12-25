@@ -13,3 +13,6 @@ generic-y += text-patching.h
 generic-y += vmlinux.lds.h
 generic-y += syscalls.h
 generic-y += user.h
+generic-y += qrwlock.h
+generic-y += qrwlock_types.h
+generic-y += ticket_spinlock.h
