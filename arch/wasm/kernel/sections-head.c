@@ -4,3 +4,9 @@
 #define S(sec, start, stop) \
 	char start[0] __attribute__((section(#sec), used, aligned(1)));
 #include "sections.h"
+
+/*
+ * The bounds of the read-only data (is_kernel_rodata(), kfree_const()):
+ * wasm-ld puts the segments .rodata* before all others, each name for itself.
+ */
+char __start_rodata[0] __attribute__((section(".rodata..wasm_start"), used, aligned(1)));
