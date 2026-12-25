@@ -32,6 +32,7 @@ Every push of a changed kernel makes a release
 | --- | --- |
 | `arch/wasm` | the port: tasks on stacks of the engine, page tables in our own format, the user ABI of arm64 with its vDSO |
 | `arch/wasm/configs/pod.config` | the options on top of `allnoconfig` |
+| `arch/wasm/configs/node.config` | more of them, for a kernel that runs a kubelet with containerd (`join --here` of tabernetes): cgroups, overlayfs, bridge, VXLAN, netfilter |
 | `arch/wasm/include/asm/a64_cpu.h` | the contract with the CPU emulator, the same file as in tabernetes |
 | `fs/tabfs` | the file systems of a pod: images and volumes |
 | `drivers/net/wasm_net.c`, `drivers/tty/hvc/hvc_wasm_pod.c` | the network and the control line of the pod |
@@ -50,5 +51,13 @@ KCONFIG_ALLCONFIG=arch/wasm/configs/pod.config make ARCH=wasm LLVM=-20 LD=wasm-l
 make ARCH=wasm LLVM=-20 LD=wasm-ld-20 -j"$(nproc)" vmlinux.wasm
 ```
 
+The kernel of a node takes both files:
+
+```bash
+cat arch/wasm/configs/pod.config arch/wasm/configs/node.config > /tmp/node.config
+KCONFIG_ALLCONFIG=/tmp/node.config make O=/tmp/node ARCH=wasm LLVM=-20 LD=wasm-ld-20 allnoconfig
+make O=/tmp/node ARCH=wasm LLVM=-20 LD=wasm-ld-20 -j"$(nproc)" vmlinux.wasm
+```
+
 To try it in a checkout of tabernetes, copy `vmlinux.wasm` to
-`wasmkernel/dist/`.
+`wasmkernel/dist/`, the one of a node to `wasmkernel/dist/node/`.

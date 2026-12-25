@@ -3,8 +3,9 @@
 #
 #   docker build -f tabernetes/Dockerfile --output type=local,dest=out .
 #
-# writes to out/kernel what a pod needs (vmlinux.wasm and the licenses) and to
-# out/debug the configuration.
+# writes to out/kernel what a pod needs (vmlinux.wasm and the licenses), the
+# larger kernel of a Kubernetes node in the browser (node/vmlinux.wasm), and to
+# out/debug the configurations.
 ARG KERNEL_IMAGE=mirror.gcr.io/library/ubuntu:26.04
 
 FROM --platform=$BUILDPLATFORM ${KERNEL_IMAGE} AS build
@@ -21,25 +22,38 @@ WORKDIR /src
 COPY . /src
 ENV ARCH=wasm LLVM=-20 LD=wasm-ld-20 WASM_OPT=/opt/binaryen/package/bin/wasm-opt
 RUN set -eux; \
-    KCONFIG_ALLCONFIG=arch/wasm/configs/pod.config make -s allnoconfig LD="$LD"; \
-    for o in $(sed -n 's/^CONFIG_\([A-Z0-9_]*\)=y$/\1/p' arch/wasm/configs/pod.config); do \
-      grep -q "^CONFIG_$o=y" .config || { echo "pod.config: CONFIG_$o did not make it into .config" >&2; exit 1; }; \
-    done; \
-    make -s -j"$(nproc)" vmlinux.wasm LD="$LD"; \
-    mkdir -p /out/kernel/licenses /out/debug; \
-    cp vmlinux.wasm /out/kernel/vmlinux.wasm; \
+    mkdir -p /out/kernel/licenses /out/kernel/node /out/debug; \
+    # build <directory> <configuration>...: the options are on top of allnoconfig
+    build() { \
+      dir="/build/$1"; shift; \
+      mkdir -p "$dir"; \
+      (cd arch/wasm/configs && cat "$@") > "$dir.config"; \
+      KCONFIG_ALLCONFIG="$dir.config" make -s O="$dir" allnoconfig LD="$LD"; \
+      for o in $(sed -n 's/^CONFIG_\([A-Z0-9_]*\)=y$/\1/p' "$dir.config"); do \
+        grep -q "^CONFIG_$o=y" "$dir/.config" || { echo "$*: CONFIG_$o did not make it into .config" >&2; exit 1; }; \
+      done; \
+      make -s O="$dir" -j"$(nproc)" vmlinux.wasm LD="$LD"; \
+    }; \
+    build pod pod.config; \
+    cp /build/pod/vmlinux.wasm /out/kernel/vmlinux.wasm; \
+    cp /build/pod/.config /out/debug/config; \
+    build node pod.config node.config; \
+    cp /build/node/vmlinux.wasm /out/kernel/node/vmlinux.wasm; \
+    cp /build/node/.config /out/debug/config-node; \
     # Linux is GPL-2.0 with the syscall note: its license goes with it.
     cat COPYING LICENSES/preferred/GPL-2.0 LICENSES/exceptions/Linux-syscall-note > /out/kernel/licenses/linux.txt; \
     make -s kernelversion > /out/kernel/licenses/linux-version.txt; \
-    cp .config /out/debug/config
+    rm -rf /build
 # the engine of Node.js (V8, as in Chrome) takes it, and what the host calls is there
 RUN node -e ' \
-    const m = new WebAssembly.Module(require("fs").readFileSync("/out/kernel/vmlinux.wasm")); \
+    for (const file of ["vmlinux.wasm", "node/vmlinux.wasm"]) { \
+    const m = new WebAssembly.Module(require("fs").readFileSync("/out/kernel/" + file)); \
     const have = new Set(WebAssembly.Module.exports(m).map((e) => e.name)); \
     const missing = ["wasm_boot_params", "wasm_boot", "wasm_resume", "wasm_task_entry", "wasm_irq_pending"].filter((n) => !have.has(n)); \
-    if (missing.length) throw new Error("vmlinux.wasm does not export " + missing); \
+    if (missing.length) throw new Error(file + " does not export " + missing); \
     const memory = WebAssembly.Module.imports(m).find((i) => i.kind === "memory"); \
-    if (memory?.module !== "env") throw new Error("vmlinux.wasm does not import env.memory");'
+    if (memory?.module !== "env") throw new Error(file + " does not import env.memory"); \
+    }'
 
 FROM scratch
 COPY --from=build /out/ /

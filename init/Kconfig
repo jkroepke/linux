@@ -570,7 +570,7 @@ endmenu # "CPU/Task time and stats accounting"
 
 config CPU_ISOLATION
 	bool "CPU isolation"
-	depends on SMP
+	depends on SMP || WASM
 	default y
 	help
 	  Make sure that CPUs running critical tasks are not disturbed by
@@ -1105,7 +1105,7 @@ config CGROUP_HUGETLB
 
 config CPUSETS
 	bool "Cpuset controller"
-	depends on SMP
+	depends on SMP || WASM
 	select UNION_FIND
 	select CPU_ISOLATION
 	help

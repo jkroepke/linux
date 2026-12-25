@@ -1067,6 +1067,10 @@ void rebuild_sched_domains_locked(void)
 	partition_sched_domains(ndoms, doms, attr);
 }
 #else /* !CONFIG_SMP */
+void dl_rebuild_rd_accounting(void)
+{
+}
+
 void rebuild_sched_domains_locked(void)
 {
 }
