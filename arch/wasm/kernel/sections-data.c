@@ -33,8 +33,6 @@ NOWHERE(__noinstr_text_start);
 NOWHERE(__noinstr_text_end);
 NOWHERE(__kprobes_text_start);
 NOWHERE(__kprobes_text_end);
-NOWHERE(__start_rodata);
-NOWHERE(__end_rodata);
 NOWHERE(_sdata);
 NOWHERE(_edata);
 NOWHERE(__bss_start);
