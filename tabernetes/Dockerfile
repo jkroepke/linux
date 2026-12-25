@@ -20,6 +20,9 @@ ADD --checksum=sha256:2b6d8f751d06b3631dc3ee7ffc91d5d76c13eb6352fb3743e98858036c
 RUN mkdir /opt/binaryen && tar -xzf /binaryen.tgz -C /opt/binaryen
 WORKDIR /src
 COPY . /src
+# who built it, in "Linux version" of dmesg and /proc/version; uname -r has the
+# CONFIG_LOCALVERSION of pod.config and nothing of git (LOCALVERSION is set)
+ENV KBUILD_BUILD_USER=jkroepke KBUILD_BUILD_HOST=tabernetes LOCALVERSION=
 ENV ARCH=wasm LLVM=-20 LD=wasm-ld-20 WASM_OPT=/opt/binaryen/package/bin/wasm-opt
 RUN set -eux; \
     mkdir -p /out/kernel/licenses /out/kernel/node /out/debug; \
@@ -37,6 +40,8 @@ RUN set -eux; \
     build pod pod.config; \
     cp /build/pod/vmlinux.wasm /out/kernel/vmlinux.wasm; \
     cp /build/pod/.config /out/debug/config; \
+    # what uname -r says, for kubectl get nodes
+    cp /build/pod/include/config/kernel.release /out/kernel/licenses/linux-release.txt; \
     build node pod.config node.config; \
     cp /build/node/vmlinux.wasm /out/kernel/node/vmlinux.wasm; \
     cp /build/node/.config /out/debug/config-node; \
