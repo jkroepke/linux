@@ -9,10 +9,11 @@
  * length of the next frame and lets the host write it into the buffers of
  * an skb.
  *
- * The host is the other end of every connection (it ends TCP itself), so
- * nothing is lost or damaged on the way: checksums are left out in both
- * directions, and a segment may be as large as an IP packet (TSO; the host
- * chooses the MTU for the other direction).
+ * The host is the other end of a connection, or it passes the packets on to
+ * the kernel of another pod. Nothing is lost or damaged on the way: checksums
+ * are left out in both directions, and a segment of TCP may be as large as an
+ * IP packet in both directions, whatever the MTU is (TSO, and the like of
+ * LRO).
  */
 
 #include <linux/etherdevice.h>
@@ -21,6 +22,8 @@
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
+#include <net/ip.h>
+#include <net/tcp.h>
 #include <asm/hostdev.h>
 
 /* a piece of a frame; the layout is that of the host */
@@ -102,6 +105,32 @@ static netdev_tx_t wasm_net_xmit(struct sk_buff *skb, struct net_device *dev)
 	return NETDEV_TX_OK;
 }
 
+/*
+ * A packet of TCP that is larger than the MTU is several segments in one:
+ * TCP and a bridge or a tunnel behind it want to know their size.
+ */
+static void wasm_net_rx_gso(struct sk_buff *skb, const struct net_device *dev)
+{
+	const struct iphdr *ip = (const struct iphdr *)skb->data;
+	const struct tcphdr *th;
+	unsigned int hlen;
+
+	if (skb->len <= dev->mtu || skb->protocol != htons(ETH_P_IP) ||
+	    ip->protocol != IPPROTO_TCP || ip_is_fragment(ip))
+		return;
+	hlen = ip->ihl * 4;
+	if (hlen < sizeof(*ip) || skb_headlen(skb) < hlen + sizeof(*th))
+		return;
+	th = (const struct tcphdr *)(skb->data + hlen);
+	hlen += th->doff * 4;
+	if (hlen >= dev->mtu)
+		return;
+	skb_shinfo(skb)->gso_size = dev->mtu - hlen;
+	skb_shinfo(skb)->gso_segs = DIV_ROUND_UP(skb->len - hlen,
+						 dev->mtu - hlen);
+	skb_shinfo(skb)->gso_type = SKB_GSO_TCPV4;
+}
+
 static int wasm_net_poll(struct napi_struct *napi, int budget)
 {
 	struct net_device *dev = napi->dev;
@@ -142,6 +171,7 @@ static int wasm_net_poll(struct napi_struct *napi, int budget)
 		wasm_host_net_rx(segs, wasm_net_segs(segs, skb));
 		skb->protocol = eth_type_trans(skb, dev);
 		skb->ip_summed = CHECKSUM_UNNECESSARY;
+		wasm_net_rx_gso(skb, dev);
 		dev->stats.rx_packets++;
 		dev->stats.rx_bytes += len;
 		napi_gro_receive(napi, skb);
