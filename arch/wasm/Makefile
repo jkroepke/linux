@@ -25,7 +25,7 @@ boot := arch/wasm/boot
 
 PHONY += vmlinux.wasm
 vmlinux.wasm: vmlinux.a $(KBUILD_VMLINUX_LIBS)
-	$(Q)LD="$(LD)" KBUILD_VMLINUX_LIBS="$(KBUILD_VMLINUX_LIBS)" $(CONFIG_SHELL) $(srctree)/arch/wasm/boot/link.sh
+	+$(Q)LD="$(LD)" MAKE="$(MAKE)" KBUILD_VMLINUX_LIBS="$(KBUILD_VMLINUX_LIBS)" $(CONFIG_SHELL) $(srctree)/arch/wasm/boot/link.sh
 
 define archhelp
 	echo  '  vmlinux.wasm    - the kernel as a WebAssembly module'

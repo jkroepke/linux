@@ -28,6 +28,10 @@ for lib in ${KBUILD_VMLINUX_LIBS}; do
 	libs="${libs} ${lib}"
 done
 
+# the version with the build number and the date; init/version.c only has a
+# weak one without them
+${MAKE:-make} -f "${srctree:-.}/scripts/Makefile.build" obj=init init/version-timestamp.o
+
 ${LD} -o vmlinux.wasm64 -mwasm64 \
 	--no-entry --no-gc-sections --no-merge-data-segments \
 	--import-memory --global-base=$((base)) -z stack-size=4096 \
@@ -37,7 +41,7 @@ ${LD} -o vmlinux.wasm64 -mwasm64 \
 	-Map=vmlinux.wasm.map --error-limit=0 \
 	arch/wasm/kernel/sections-head.o \
 	--whole-archive vmlinux.a --no-whole-archive \
-	${libs} \
+	init/version-timestamp.o ${libs} \
 	arch/wasm/kernel/sections-tail.o
 
 ${WASM_OPT} --memory64-lowering --table64-lowering ${WASM_OPT_FLAGS} \
