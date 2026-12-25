@@ -212,12 +212,19 @@ struct cpu_attr {
 	const struct cpumask *const map;
 };
 
+#ifdef CONFIG_WASM_USER_CPUS
+#include <asm/usercpu.h>
+#endif
 static ssize_t show_cpus_attr(struct device *dev,
 			      struct device_attribute *attr,
 			      char *buf)
 {
 	struct cpu_attr *ca = container_of(attr, struct cpu_attr, attr);
 
+#ifdef CONFIG_WASM_USER_CPUS
+	if (wasm_nr_cpus > 1)
+		return sysfs_emit(buf, "0-%u\n", wasm_nr_cpus - 1);
+#endif
 	return sysfs_emit(buf, "%*pbl\n", cpumask_pr_args(ca->map));
 }
 

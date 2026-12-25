@@ -31,6 +31,12 @@ struct thread_struct {
 	/* of the last fault, for the signal frame */
 	unsigned long	fault_address;
 	unsigned long	fault_code;
+#ifdef CONFIG_WASM_USER_CPUS
+	/* instructions of user code between two entries of the kernel (average) */
+	u32		run_avg;
+	/* the CPU that has its code and translations */
+	u32		user_cpu;
+#endif
 };
 
 #define INIT_THREAD { }

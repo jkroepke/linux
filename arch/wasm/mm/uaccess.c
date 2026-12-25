@@ -40,7 +40,7 @@ static void *user_page(unsigned long addr, bool write)
 				if (unlikely((e & need) != need))
 					break;
 				if (unlikely((e & set) != set))
-					*ep = e | set;
+					__atomic_fetch_or(ep, set, __ATOMIC_SEQ_CST);
 				return __va((e & _PAGE_ADDR) | (addr & ~PAGE_MASK));
 			}
 			if (unlikely(!(e & _PAGE_PRESENT)))

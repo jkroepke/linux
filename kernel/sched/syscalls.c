@@ -1308,6 +1308,9 @@ long sched_getaffinity(pid_t pid, struct cpumask *mask)
  * Return: size of CPU mask copied to user_mask_ptr on success. An
  * error code otherwise.
  */
+#ifdef CONFIG_WASM_USER_CPUS
+#include <asm/usercpu.h>
+#endif
 SYSCALL_DEFINE3(sched_getaffinity, pid_t, pid, unsigned int, len,
 		unsigned long __user *, user_mask_ptr)
 {
@@ -1326,6 +1329,9 @@ SYSCALL_DEFINE3(sched_getaffinity, pid_t, pid, unsigned int, len,
 	if (ret == 0) {
 		unsigned int retlen = min(len, cpumask_size());
 
+#ifdef CONFIG_WASM_USER_CPUS
+		cpumask_bits(mask)[0] = (1UL << wasm_nr_cpus) - 1;
+#endif
 		if (copy_to_user(user_mask_ptr, cpumask_bits(mask), retlen))
 			ret = -EFAULT;
 		else

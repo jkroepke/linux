@@ -53,6 +53,17 @@ void wasm_mm_load(struct mm_struct *mm)
 	a64_set_space(__pa(mm->pgd), id & ASID_MASK);
 }
 
+/* The address space for another CPU (kernel/usercpu.c) */
+void wasm_mm_ids(struct mm_struct *mm, u32 *pgd, u32 *asid)
+{
+	unsigned long id = mm->context.id;
+
+	if (unlikely((id ^ asid_generation) >> ASID_BITS))
+		mm->context.id = id = new_asid();
+	*pgd = __pa(mm->pgd);
+	*asid = id & ASID_MASK;
+}
+
 /* The CPU emulator is new: it has no address space and no translations */
 void wasm_tlb_forget(void)
 {

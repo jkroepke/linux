@@ -42,5 +42,5 @@ ${LD} -o vmlinux.wasm64 -mwasm64 \
 
 ${WASM_OPT} --memory64-lowering --table64-lowering ${WASM_OPT_FLAGS} \
 	--enable-memory64 --enable-bulk-memory --enable-mutable-globals \
-	--enable-sign-ext --enable-nontrapping-float-to-int \
+	--enable-threads --enable-sign-ext --enable-nontrapping-float-to-int \
 	-g -o vmlinux.wasm vmlinux.wasm64

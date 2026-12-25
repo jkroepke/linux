@@ -20,7 +20,8 @@ static inline int arch_futex_atomic_op_inuser(int op, u32 oparg, int *oval,
 	p = wasm_user_ptr((unsigned long)uaddr, true);
 	if (!p)
 		return -EFAULT;
-	oldval = *p;
+again:
+	oldval = READ_ONCE(*p);
 
 	switch (op) {
 	case FUTEX_OP_SET:
@@ -41,7 +42,12 @@ static inline int arch_futex_atomic_op_inuser(int op, u32 oparg, int *oval,
 	default:
 		return -ENOSYS;
 	}
-	*p = newval;
+	if (IS_ENABLED(CONFIG_WASM_USER_CPUS)) {
+		if (__sync_val_compare_and_swap(p, oldval, newval) != oldval)
+			goto again;
+	} else {
+		*p = newval;
+	}
 	*oval = oldval;
 	return 0;
 }
@@ -56,6 +62,10 @@ static inline int futex_atomic_cmpxchg_inatomic(u32 *uval, u32 __user *uaddr,
 	p = wasm_user_ptr((unsigned long)uaddr, true);
 	if (!p)
 		return -EFAULT;
+	if (IS_ENABLED(CONFIG_WASM_USER_CPUS)) {
+		*uval = __sync_val_compare_and_swap(p, oldval, newval);
+		return 0;
+	}
 	*uval = *p;
 	if (*p == oldval)
 		*p = newval;

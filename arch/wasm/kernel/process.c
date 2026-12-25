@@ -21,6 +21,7 @@
 #include <asm/switch_to.h>
 #include <asm/processor.h>
 #include <asm/traps.h>
+#include <asm/usercpu.h>
 
 struct task_struct *wasm_current = &init_task;
 static struct task_struct *wasm_last_task;
@@ -138,7 +139,7 @@ void arch_cpu_idle(void)
 {
 	s64 ms = wasm_timer_sleep_ms();
 
-	if (!wasm_irq_pending && ms != 0)
+	if (!wasm_irq_pending && !wasm_user_done() && ms != 0)
 		wasm_host_idle(ms);
 	wasm_timer_poll(false);
 	wasm_do_irqs();

@@ -631,11 +631,19 @@ static int membarrier_get_registrations(void)
  *        smp_mb()           X           O            O
  *        sys_membarrier()   O           O            O
  */
+#ifdef CONFIG_WASM_USER_CPUS
+#include <asm/cpu.h>
+#include <asm/usercpu.h>
+#endif
 SYSCALL_DEFINE3(membarrier, int, cmd, unsigned int, flags, int, cpu_id)
 {
 	switch (cmd) {
 	case MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ:
-		if (unlikely(flags && flags != MEMBARRIER_CMD_FLAG_CPU))
+#ifdef CONFIG_WASM_USER_CPUS
+	if (cmd != MEMBARRIER_CMD_QUERY && wasm_nr_cpus > 1)
+		a64_sync();
+#endif
+	if (unlikely(flags && flags != MEMBARRIER_CMD_FLAG_CPU))
 			return -EINVAL;
 		break;
 	default:

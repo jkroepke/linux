@@ -21,6 +21,7 @@
 #include <asm/syscall.h>
 #include <asm/traps.h>
 #include <asm/unistd.h>
+#include <asm/usercpu.h>
 
 /* instructions of user code between two looks at the clock */
 #define WASM_SLICE		100000
@@ -196,11 +197,22 @@ void wasm_user_loop(void)
 		/* user code is not in a system call */
 		regs->syscallno = NO_SYSCALL;
 
+		if (!(flags & _TIF_SINGLESTEP) && wasm_user_offload()) {
+			ev = wasm_user_remote(regs);
+			/* others ran here */
+			slice_start = info->icount;
+			used = 0;
+			if (ev == A64_EV_BUDGET || ev == A64_EV_PENDING)
+				continue;
+			goto event;
+		}
 		wasm_mm_load(current->mm);
 		ev = a64_run(WASM_PTR(regs), WASM_SLICE - used,
 			     unlikely(flags & _TIF_SINGLESTEP) ? A64_RUN_STEP : 0);
+		wasm_user_ran(info->icount - slice_start);
 		used += (u32)(info->icount - slice_start) + WASM_ENTRY_COST;
 		slice_start = info->icount;
+event:
 
 		switch (ev) {
 		case A64_EV_SYSCALL:

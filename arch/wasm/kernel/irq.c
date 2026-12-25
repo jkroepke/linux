@@ -12,6 +12,7 @@
 #include <linux/seq_file.h>
 #include <asm/host.h>
 #include <asm/irq_regs.h>
+#include <asm/usercpu.h>
 
 unsigned long wasm_irq_enabled;
 __visible unsigned long wasm_irq_pending;
@@ -21,6 +22,7 @@ void wasm_do_irqs(void)
 {
 	unsigned long pending = wasm_irq_pending;
 
+	wasm_user_poll();
 	if (likely(!pending))
 		return;
 	wasm_irq_pending = 0;

@@ -1129,8 +1129,18 @@ static inline void cancel_protect_slice(struct sched_entity *se)
  *
  * Which allows tree pruning through eligibility.
  */
+#ifdef CONFIG_WASM_USER_CPUS
+#include <asm/usercpu.h>
+#endif
 static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 {
+#ifdef CONFIG_WASM_USER_CPUS
+	/* a task that came back from another CPU: that CPU waits for it */
+	struct task_struct *back = wasm_user_back();
+
+	if (back && back->se.on_rq && !back->se.sched_delayed)
+		return &back->se;
+#endif
 	struct rb_node *node = cfs_rq->tasks_timeline.rb_root.rb_node;
 	struct sched_entity *se = __pick_first_entity(cfs_rq);
 	struct sched_entity *curr = cfs_rq->curr;

@@ -83,8 +83,17 @@ config PAGE_OFFSET
 	hex
 	default 0x0
 
+config WASM_USER_CPUS
+	bool "User code on several CPUs"
+	help
+	  The kernel stays on one CPU. Tasks that run user code for long without
+	  entering the kernel run it on another instance of the CPU emulator,
+	  in a thread of the host with the same (shared) linear memory. For
+	  the scheduler such a task sleeps (kernel/usercpu.c).
+
 config WASM_KERNEL_BASE
 	hex "Address of the kernel image in the linear memory"
+	default 0x04000000 if WASM_USER_CPUS
 	default 0x01000000
 	help
 	  The CPU emulator has its statics, tables and caches at the start of

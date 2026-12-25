@@ -22,6 +22,7 @@
 #include <asm/elf.h>
 #include <asm/cpu.h>
 #include <asm/hwcap.h>
+#include <asm/usercpu.h>
 
 /* set by wasm-ld: the end of the image with its bss and its first stack */
 extern char __heap_base[];
@@ -127,7 +128,7 @@ static int show_cpuinfo(struct seq_file *m, void *v)
 {
 	int i;
 
-	seq_puts(m, "processor\t: 0\n");
+	seq_printf(m, "processor\t: %ld\n", (long)v - 1);
 	seq_puts(m, "BogoMIPS\t: 2000.00\n");
 	seq_puts(m, "Features\t:");
 	for (i = 0; i < 64; i++)
@@ -148,13 +149,13 @@ static int show_cpuinfo(struct seq_file *m, void *v)
 
 static void *c_start(struct seq_file *m, loff_t *pos)
 {
-	return *pos < 1 ? (void *)1 : NULL;
+	return *pos < wasm_nr_cpus ? (void *)(unsigned long)(*pos + 1) : NULL;
 }
 
 static void *c_next(struct seq_file *m, void *v, loff_t *pos)
 {
 	++*pos;
-	return NULL;
+	return c_start(m, pos);
 }
 
 static void c_stop(struct seq_file *m, void *v)
