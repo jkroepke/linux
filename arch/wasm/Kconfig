@@ -76,6 +76,7 @@ config HZ
 config SMP
 	bool "Several CPUs"
 	select GENERIC_SMP_IDLE_THREAD
+	select ARCH_SUPPORTS_ATOMIC_RMW
 	select ARCH_USE_QUEUED_RWLOCKS
 
 config NR_CPUS
