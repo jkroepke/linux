@@ -7,6 +7,7 @@
  * for user code and the walk starts again.
  */
 
+#include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/sched.h>
 #include <linux/uaccess.h>
@@ -193,3 +194,12 @@ long strnlen_user(const char __user *src, long n)
 	return n + 1;
 }
 EXPORT_SYMBOL(strnlen_user);
+
+/* An access outside of the memory ends the kernel, there is no fault to handle */
+bool copy_from_kernel_nofault_allowed(const void *unsafe_src, size_t size)
+{
+	unsigned long from = (unsigned long)unsafe_src;
+	unsigned long end = (unsigned long)max_low_pfn << PAGE_SHIFT;
+
+	return from >= PAGE_SIZE && size <= end && from <= end - size;
+}
