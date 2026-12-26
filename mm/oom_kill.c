@@ -999,20 +999,30 @@ static int oom_kill_memcg_member(struct task_struct *task, void *message)
 	return 0;
 }
 
+static bool has_memcg(struct task_struct *p)
+{
+#ifdef CONFIG_MEMCG
+	return !mem_cgroup_is_root(mem_cgroup_from_task(p));
+#else
+	return false;
+#endif
+}
+
 /*
  * The kubelet sets memory.oom.group: a container ends as a whole when one of
- * its processes runs out of memory. Here a container is a PID namespace.
+ * its processes runs out of memory. Here a container is a PID namespace, if
+ * nobody made a memory cgroup for it.
  */
 static void oom_kill_container(struct task_struct *victim, const char *message)
 {
 	struct pid_namespace *ns;
 	struct task_struct *reaper;
 
-	if (!IS_ENABLED(CONFIG_RAM_ON_DEMAND) || IS_ENABLED(CONFIG_MEMCG))
+	if (!IS_ENABLED(CONFIG_RAM_ON_DEMAND))
 		return;
 	rcu_read_lock();
 	ns = task_active_pid_ns(victim);
-	if (ns && ns != &init_pid_ns) {
+	if (ns && ns != &init_pid_ns && !has_memcg(victim)) {
 		reaper = READ_ONCE(ns->child_reaper);
 		if (reaper && !same_thread_group(reaper, victim)) {
 			pr_err("%s: Killing process %d (%s), the first one of the container\n",
