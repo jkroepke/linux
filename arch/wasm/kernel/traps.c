@@ -193,8 +193,11 @@ static void wake_here(void *task)
 	wake_up_state(task, TASK_PARKED);
 }
 
-/* The task sleeps until @cpu wakes it, and goes on there */
-static void go_to(int cpu)
+/*
+ * The task sleeps until @cpu wakes it, and goes on there: with @fn if it is a
+ * kernel thread. It may come back here without a move.
+ */
+static void go_to(int cpu, int (*fn)(void *), void *arg)
 {
 	call_single_data_t *csd = this_cpu_ptr(&move_csd);
 
@@ -205,7 +208,30 @@ static void go_to(int cpu)
 	/* nobody else wakes it, and it leaves the queue here at once */
 	set_special_state(TASK_PARKED);
 	smp_call_function_single_async(cpu, csd);
-	schedule_user();
+	current->thread.kthread_fn = fn;
+	current->thread.kthread_arg = arg;
+	WRITE_ONCE(current->thread.movable, true);
+	schedule();
+	WRITE_ONCE(current->thread.movable, false);
+	current->thread.kthread_fn = NULL;
+}
+
+/*
+ * After a change of its CPUs a task stays where its stack is
+ * (affine_move_task()): it leaves by itself, before it returns to user code,
+ * or a kernel thread where it can go on with @fn.
+ */
+void wasm_leave_cpu(int (*fn)(void *), void *arg)
+{
+	int cpu;
+
+	while (!cpumask_test_cpu(smp_processor_id(), current->cpus_ptr)) {
+		cpu = cpumask_any_and(cpu_active_mask, current->cpus_ptr);
+		if (cpu >= nr_cpu_ids)
+			break;
+		go_to(cpu, fn, arg);
+		cpu_relax();
+	}
 }
 #endif
 
@@ -227,7 +253,7 @@ void wasm_user_loop(void)
 			int cpu = wasm_spread();
 
 			if (cpu >= 0)
-				go_to(cpu);
+				go_to(cpu, NULL, NULL);
 #endif
 			slice_start = info->icount;
 			used = 0;
@@ -242,8 +268,12 @@ void wasm_user_loop(void)
 			}
 			if (flags & (_TIF_SIGPENDING | _TIF_NOTIFY_SIGNAL))
 				wasm_do_signal(regs);
-			if (flags & _TIF_NOTIFY_RESUME)
+			if (flags & _TIF_NOTIFY_RESUME) {
 				resume_user_mode_work(regs);
+#ifdef CONFIG_SMP
+				wasm_leave_cpu(NULL, NULL);
+#endif
+			}
 		}
 		/* user code is not in a system call */
 		regs->syscallno = NO_SYSCALL;

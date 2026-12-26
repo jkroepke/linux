@@ -3785,6 +3785,13 @@ static int rescuer_thread(void *__rescuer)
 	struct workqueue_struct *wq = rescuer->rescue_wq;
 	bool should_stop;
 
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+	/* on the CPU of the pool now, see below */
+	if (rescuer->rescue_pwq) {
+		should_stop = kthread_should_stop();
+		goto moved;
+	}
+#endif
 	set_user_nice(current, RESCUER_NICE_LEVEL);
 
 	/*
@@ -3812,7 +3819,7 @@ repeat:
 		struct pool_workqueue *pwq = list_first_entry(&wq->maydays,
 					struct pool_workqueue, mayday_node);
 		struct worker_pool *pool = pwq->pool;
-		unsigned int count = 0;
+		unsigned int count;
 
 		__set_current_state(TASK_RUNNING);
 		list_del_init(&pwq->mayday_node);
@@ -3821,6 +3828,16 @@ repeat:
 
 		worker_attach_to_pool(rescuer, pool);
 
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+		/* its stack cannot go to the CPU of the pool: it starts again there */
+		rescuer->rescue_pwq = pwq;
+		wasm_leave_cpu(rescuer_thread, rescuer);
+moved:
+		pwq = rescuer->rescue_pwq;
+		pool = pwq->pool;
+		rescuer->rescue_pwq = NULL;
+#endif
+		count = 0;
 		raw_spin_lock_irq(&pool->lock);
 
 		WARN_ON_ONCE(!list_empty(&rescuer->scheduled));

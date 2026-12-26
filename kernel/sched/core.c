@@ -37,6 +37,7 @@
 #include <linux/sched/loadavg.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/nohz.h>
+#include <linux/resume_user_mode.h>
 #include <linux/sched/rseq_api.h>
 #include <linux/sched/rt.h>
 
@@ -3117,6 +3118,12 @@ static int affine_move_task(struct rq *rq, struct task_struct *p, struct rq_flag
 			complete = true;
 		}
 
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+		/* it leaves before it returns to user code: wasm_leave_cpu() */
+		if (!cpumask_test_cpu(task_cpu(p), &p->cpus_mask) &&
+		    !wasm_task_movable(p) && !(p->flags & PF_KTHREAD))
+			set_notify_resume(p);
+#endif
 		preempt_disable();
 		task_rq_unlock(rq, p, rf);
 		if (push_task) {
