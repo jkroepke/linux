@@ -233,7 +233,7 @@ static int tabfs_host_read(u32 blob, u64 off, struct tabfs_seg *segs, u32 n)
 	clear_bit(token, &tabfs_ready);
 	r = wasm_host_tabfs_read(blob, (u32)off, (u32)(off >> 32), WASM_PTR(segs), n, token);
 	if (!r) {
-		wait_event(tabfs_wq, test_bit(token, &tabfs_ready));
+		wait_event(tabfs_wq, test_bit_acquire(token, &tabfs_ready));
 		r = tabfs_status[token] ? -EIO : 1;
 	}
 	clear_bit(token, &tabfs_busy);
@@ -296,6 +296,7 @@ static int tabfs_fill_pages(struct inode *inode, struct folio **folios, unsigned
 	struct tabfs_inode *ti = TABFS_I(inode);
 	struct tabfs_seg segs[TABFS_SEGS];
 	DECLARE_BITMAP(have, TABFS_SEGS);
+	u64 backed = READ_ONCE(ti->backed);
 	unsigned int nsegs = 0, i;
 	loff_t start = 0;
 	int err = 0;
@@ -311,8 +312,8 @@ static int tabfs_fill_pages(struct inode *inode, struct folio **folios, unsigned
 			void *addr = folio_address(folios[i]);
 			loff_t pos = folio_pos(folios[i]);
 
-			if (pos < ti->backed)
-				len = min_t(u64, PAGE_SIZE, ti->backed - pos);
+			if (pos < backed)
+				len = min_t(u64, PAGE_SIZE, backed - pos);
 			if (len < PAGE_SIZE)
 				memset(addr + len, 0, PAGE_SIZE - len);
 			if (len) {
@@ -514,6 +515,9 @@ static void tabfs_set_size(struct inode *inode, loff_t size)
 		if (IS_ERR(folio))
 			folio = NULL;
 	}
+	/* first, so that a read of another CPU does not bring back what is cut off */
+	if (ti->backed > size)
+		WRITE_ONCE(ti->backed, size);
 	truncate_setsize(inode, size);
 	if (folio) {
 		folio_lock(folio);
@@ -522,12 +526,8 @@ static void tabfs_set_size(struct inode *inode, loff_t size)
 		folio_unlock(folio);
 		folio_put(folio);
 	}
-	if (size < old) {
-		if (ti->backed > size)
-			ti->backed = size;
-		if (ti->stored)
-			tabfs_forget(inode, DIV_ROUND_UP(size, PAGE_SIZE));
-	}
+	if (size < old && ti->stored)
+		tabfs_forget(inode, DIV_ROUND_UP(size, PAGE_SIZE));
 	atomic64_add(size - old, &sbi->bytes);
 }
 
@@ -658,7 +658,6 @@ static void tabfs_add_range(struct tabfs_inode *ti, u32 layer, const struct tabf
 		ti->ranges[ti->nranges].first = le32_to_cpu(e->a);
 		ti->ranges[ti->nranges].count = le32_to_cpu(e->b);
 		ti->nranges++;
-		ti->populated = false;
 	}
 	if (flags & TABFS_OPAQUE)
 		ti->opaque = true;
@@ -702,6 +701,11 @@ static struct inode *tabfs_iget(struct super_block *sb, u32 layer, u32 idx)
 			iput(inode);
 			return NULL;
 		}
+		/*
+		 * Also without children here: the layers below may add some, and
+		 * a lookup of another CPU waits for them at the lock.
+		 */
+		ti->populated = false;
 		ti->implicit = true;
 		tabfs_add_range(ti, layer, e);
 		ti->implicit = le32_to_cpu(e->nlink) & TABFS_IMPLICIT;
@@ -758,7 +762,8 @@ static int tabfs_populate(struct inode *dir, struct dentry *parent)
 	u32 r, i, nwh = 0, cap = 0, subdirs = 0;
 	int err = 0;
 
-	if (ti->populated)
+	/* with the dentries that another CPU made */
+	if (smp_load_acquire(&ti->populated))
 		return 0;
 	mutex_lock(&sbi->lock);
 	for (r = 0; !ti->populated && r < ti->nranges && !err; r++) {
@@ -823,7 +828,7 @@ static int tabfs_populate(struct inode *dir, struct dentry *parent)
 	if (!err && !ti->populated) {
 		set_nlink(dir, 2 + subdirs);
 		ti->nranges = 0;
-		ti->populated = true;
+		smp_store_release(&ti->populated, true);
 	}
 	mutex_unlock(&sbi->lock);
 	kfree(wh);

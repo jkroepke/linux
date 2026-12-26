@@ -9,10 +9,12 @@
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task_stack.h>
+#include <linux/percpu.h>
 #include <linux/ptrace.h>
 #include <linux/resume_user_mode.h>
 #include <linux/seccomp.h>
 #include <linux/signal.h>
+#include <linux/smp.h>
 #include <linux/syscalls.h>
 #include <linux/uaccess.h>
 #include <asm/cpu.h>
@@ -29,7 +31,9 @@
 /* the host gets a turn of its event loop this often while user code runs */
 #define WASM_YIELD_NS		(5 * NSEC_PER_MSEC)
 
+#ifndef CONFIG_SMP
 struct a64_info *wasm_cpu_info;
+#endif
 unsigned long wasm_elf_hwcap, wasm_elf_hwcap2;
 
 /* ESR_ELx of arm64, for the signal frame: what a handler may look at */
@@ -145,7 +149,11 @@ trace_exit:
 /* The clock, the interrupts and the host: at the end of a slice */
 static void slice_end(void)
 {
+#ifdef CONFIG_SMP
+#define last_yield	(wasm_pcpu()->last_yield)
+#else
 	static u64 last_yield;
+#endif
 	u64 now;
 
 	local_irq_disable();
@@ -163,6 +171,70 @@ static void slice_end(void)
 	}
 }
 
+/* schedule() of a task that runs user code: another CPU may go on with it */
+static void schedule_user(void)
+{
+#ifdef CONFIG_SMP
+	/* nothing of the task is on this stack */
+	current->thread.kthread_fn = NULL;
+	WRITE_ONCE(current->thread.movable, true);
+	schedule();
+	WRITE_ONCE(current->thread.movable, false);
+#else
+	schedule();
+#endif
+}
+
+#ifdef CONFIG_SMP
+static DEFINE_PER_CPU_ALIGNED(call_single_data_t, move_csd);
+
+static void wake_here(void *task)
+{
+	wake_up_state(task, TASK_PARKED);
+}
+
+/*
+ * The task sleeps until @cpu wakes it, and goes on there: with @fn if it is a
+ * kernel thread. It may come back here without a move.
+ */
+static void go_to(int cpu, int (*fn)(void *), void *arg)
+{
+	call_single_data_t *csd = this_cpu_ptr(&move_csd);
+
+	if (READ_ONCE(csd->node.u_flags) & CSD_FLAG_LOCK)
+		return;		/* the one before is still on its way */
+	INIT_CSD(csd, wake_here, current);
+	current->wake_cpu = cpu;
+	/* nobody else wakes it, and it leaves the queue here at once */
+	set_special_state(TASK_PARKED);
+	smp_call_function_single_async(cpu, csd);
+	current->thread.kthread_fn = fn;
+	current->thread.kthread_arg = arg;
+	WRITE_ONCE(current->thread.movable, true);
+	schedule();
+	WRITE_ONCE(current->thread.movable, false);
+	current->thread.kthread_fn = NULL;
+}
+
+/*
+ * After a change of its CPUs a task stays where its stack is
+ * (affine_move_task()): it leaves by itself, before it returns to user code,
+ * or a kernel thread where it can go on with @fn.
+ */
+void wasm_leave_cpu(int (*fn)(void *), void *arg)
+{
+	int cpu;
+
+	while (!cpumask_test_cpu(smp_processor_id(), current->cpus_ptr)) {
+		cpu = cpumask_any_and(cpu_active_mask, current->cpus_ptr);
+		if (cpu >= nr_cpu_ids)
+			break;
+		go_to(cpu, fn, arg);
+		cpu_relax();
+	}
+}
+#endif
+
 void wasm_user_loop(void)
 {
 	struct pt_regs *regs = current_pt_regs();
@@ -177,21 +249,31 @@ void wasm_user_loop(void)
 
 		if (used >= WASM_SLICE) {
 			slice_end();
+#ifdef CONFIG_SMP
+			int cpu = wasm_spread();
+
+			if (cpu >= 0)
+				go_to(cpu, NULL, NULL);
+#endif
 			slice_start = info->icount;
 			used = 0;
 		}
 
 		while ((flags = read_thread_flags()) & _TIF_WORK_MASK) {
 			if (flags & _TIF_NEED_RESCHED) {
-				schedule();
+				schedule_user();
 				/* others ran: the slice starts again */
 				slice_start = info->icount;
 				used = 0;
 			}
 			if (flags & (_TIF_SIGPENDING | _TIF_NOTIFY_SIGNAL))
 				wasm_do_signal(regs);
-			if (flags & _TIF_NOTIFY_RESUME)
+			if (flags & _TIF_NOTIFY_RESUME) {
 				resume_user_mode_work(regs);
+#ifdef CONFIG_SMP
+				wasm_leave_cpu(NULL, NULL);
+#endif
+			}
 		}
 		/* user code is not in a system call */
 		regs->syscallno = NO_SYSCALL;

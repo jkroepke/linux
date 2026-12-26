@@ -59,6 +59,7 @@ void update_vsyscall(struct timekeeper *tk)
 	u64 nsec = tk->tkr_mono.xtime_nsec;
 
 	d->seq++;
+	smp_wmb();
 	d->shift = shift;
 	d->mult = tk->tkr_mono.mult;
 	d->raw_mult = tk->tkr_raw.mult;
@@ -81,6 +82,7 @@ void update_vsyscall(struct timekeeper *tk)
 	set_ts(&d->ts[WASM_VDSO_MONOTONIC_COARSE],
 	       tk->xtime_sec + tk->wall_to_monotonic.tv_sec,
 	       tk->coarse_nsec + tk->wall_to_monotonic.tv_nsec, NSEC_PER_SEC);
+	smp_wmb();
 	d->seq++;
 }
 

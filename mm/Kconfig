@@ -1042,7 +1042,7 @@ config ARCH_MODULE_NEEDS_WEAK_PER_CPU
 # UP and nommu archs use km based percpu allocator
 #
 config NEED_PER_CPU_KM
-	depends on !SMP || !MMU
+	depends on !SMP || !MMU || WASM
 	bool
 	default y
 

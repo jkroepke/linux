@@ -415,10 +415,25 @@ static int kthread(void *_create)
 	 * Thread is going to call schedule(), do not preempt it,
 	 * or the creator may spend more time in wait_task_inactive().
 	 */
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+	/* it may be bound to another CPU now, and goes on there on a new stack */
+	current->thread.kthread_fn = kthread_go_on;
+	WRITE_ONCE(current->thread.movable, true);
+#endif
 	preempt_disable();
 	complete(done);
 	schedule_preempt_disabled();
 	preempt_enable();
+	kthread_go_on(NULL);
+	return 0;
+}
+
+int kthread_go_on(void *unused)
+{
+	struct kthread *self = to_kthread(current);
+	int (*threadfn)(void *data) = self->threadfn;
+	void *data = self->data;
+	int ret;
 
 	self->started = 1;
 
@@ -433,6 +448,10 @@ static int kthread(void *_create)
 	if (!test_bit(KTHREAD_SHOULD_STOP, &self->flags)) {
 		cgroup_kthread_ready();
 		__kthread_parkme(self);
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+		WRITE_ONCE(current->thread.movable, false);
+		current->thread.kthread_fn = NULL;
+#endif
 		ret = threadfn(data);
 	}
 	kthread_exit(ret);

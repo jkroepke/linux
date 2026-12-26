@@ -23,11 +23,28 @@
 #include <asm/cpu.h>
 #include <asm/hwcap.h>
 
+void wasm_smp_init(void);
+
 /* set by wasm-ld: the end of the image with its bss and its first stack */
 extern char __heap_base[];
 
 static unsigned long boot_ram_size;
 static unsigned long boot_initrd_start, boot_initrd_size;
+
+#ifdef CONFIG_SMP
+unsigned int wasm_weak_order __ro_after_init = 1;
+
+/* 0 / 0 is a NaN with the sign on x86, which keeps loads and stores in order */
+static void __init find_memory_order(void)
+{
+	volatile double zero = 0;
+	union { double d; u64 bits; } nan = { .d = zero / zero };
+
+	wasm_weak_order = !(nan.bits >> 63);
+}
+#else
+static void find_memory_order(void) { }
+#endif
 
 /*
  * The host calls this export before wasm_boot(). @ram is the size of the
@@ -74,6 +91,7 @@ void __init setup_arch(char **cmdline_p)
 	unsigned long image_end = PAGE_ALIGN((unsigned long)__heap_base);
 	u8 seed[32];
 
+	find_memory_order();
 	register_console(&wasm_early_console);
 	atomic_notifier_chain_register(&panic_notifier_list, &wasm_panic_block);
 	*cmdline_p = boot_command_line;
@@ -98,6 +116,9 @@ void __init setup_arch(char **cmdline_p)
 	max_low_pfn = max_pfn = boot_ram_size >> PAGE_SHIFT;
 	paging_init();
 	wasm_cpu_init();
+#ifdef CONFIG_SMP
+	wasm_smp_init();
+#endif
 
 	/*
 	 * Else the first getrandom() collects timer jitter: one bit per
@@ -129,7 +150,7 @@ static int show_cpuinfo(struct seq_file *m, void *v)
 {
 	int i;
 
-	seq_puts(m, "processor\t: 0\n");
+	seq_printf(m, "processor\t: %ld\n", (long)v - 1);
 	seq_puts(m, "BogoMIPS\t: 2000.00\n");
 	seq_puts(m, "Features\t:");
 	for (i = 0; i < 64; i++)
@@ -150,13 +171,13 @@ static int show_cpuinfo(struct seq_file *m, void *v)
 
 static void *c_start(struct seq_file *m, loff_t *pos)
 {
-	return *pos < 1 ? (void *)1 : NULL;
+	return *pos < num_online_cpus() ? (void *)(unsigned long)(*pos + 1) : NULL;
 }
 
 static void *c_next(struct seq_file *m, void *v, loff_t *pos)
 {
 	++*pos;
-	return NULL;
+	return c_start(m, pos);
 }
 
 static void c_stop(struct seq_file *m, void *v)

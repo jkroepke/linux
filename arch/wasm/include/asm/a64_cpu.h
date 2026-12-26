@@ -3,16 +3,28 @@
  * The contract between the wasm kernel (arch/wasm of jkroepke/linux) and
  * the CPU of user mode: an emulator of AArch64 at EL0, written in Rust, in a
  * wasm module of its own. Both modules import the same linear memory.
- * There is one CPU, so nothing here is concurrent.
  *
  * Memory: a physical address is an address of the linear memory. The CPU
- * module has its statics, tables and caches in [64 KiB, A64_CPU_END) and
- * never grows the memory. The kernel image and the RAM come after that.
+ * module has its statics, tables and caches below A64_CPU_END and never
+ * grows the memory. The kernel image and the RAM come after that, and behind
+ * them, at the end of the memory, A64_CPU_TABLES bytes for the instructions
+ * that the CPU decoded. The kernel does not see those: they are not part of
+ * the RAM that the host tells it.
  *
  * Registers: the kernel owns one struct a64_regs per task and passes its
  * address to a64_run(). The CPU keeps no register of a task anywhere else
  * once a64_run() has returned, so a task switch and fork() copy nothing in
  * the CPU.
+ *
+ * Several CPUs (CONFIG_SMP): each one is a thread of the host with an instance
+ * of the CPU and an instance of the kernel, and all of them have the same
+ * memory, a shared one. The module of CPU n is linked for the 16 MiB from
+ * n * A64_CPU_END, the kernel image comes behind the last one, and each CPU
+ * has its own A64_CPU_TABLES. A function below is about the CPU of the
+ * instance that is called, except for the flushes and a64_code_changed():
+ * when they return, no CPU uses what they are about any more. For that they
+ * wait for CPUs that are in a64_run(), so the caller may hold a lock, but not
+ * one that a64_run() is called with.
  */
 #ifndef A64_CPU_H
 #define A64_CPU_H
@@ -27,6 +39,7 @@ typedef uint64_t u64;
 
 #define A64_ABI		1
 #define A64_CPU_END	0x01000000	/* 16 MiB */
+#define A64_CPU_TABLES	0x02000000	/* 32 MiB; a page of code that runs takes 8 KiB */
 
 struct a64_regs {
 	u64 x[31];		/*   0 */
@@ -43,7 +56,8 @@ struct a64_regs {
 /*
  * Page tables: 4 KiB pages, 4 levels of 512 entries of 8 bytes, 48-bit
  * addresses. The format is ours. An address with other bits set in 55..48
- * faults; the top byte of a data address is ignored (TBI, as on Linux).
+ * faults; the top byte of an address is ignored (TBI, as on Linux): of a data
+ * address, and of the target of BR, BLR and RET, where the pc gets none.
  *
  * Entry of an upper level: PRESENT and the address of the next table.
  * Entry of the last level: the bits below and the address of the page.
@@ -89,6 +103,13 @@ struct a64_info {
  * Exports of the CPU. Pointers and physical addresses are i32, virtual
  * addresses i64.
  *
+ *   void a64_tables(i32 at)
+ *            From the host, before the kernel starts: the address of
+ *            A64_CPU_TABLES bytes of zeroes that nobody else uses.
+ *   void a64_shared(i32 at)
+ *            The same for A64_CPU_TABLES bytes that all CPUs share, for the
+ *            code that they compiled. Only a module for several CPUs has it,
+ *            and with one CPU nobody needs to call it.
  *   i32  a64_init(void)          A64_ABI; before anything else
  *   i32  a64_info(void)          struct a64_info *
  *   i32  a64_run(i32 regs, i32 budget, i32 flags)
@@ -118,11 +139,14 @@ struct a64_info {
  *   i32  jit(i32 code, i32 len, i32 slot)
  *            Makes a module of the bytes and puts its export "f" into the
  *            table of the CPU at slot, at once; 0 if it failed. The module
- *            imports only "env" "memory". The table is the export
- *            __indirect_function_table of the CPU; the slots are 4096 and
- *            up, so the host grows the table first when it is too short
- *            (table.grow). a64_init() calls jit() once with a module that
- *            needs relaxed SIMD and may fail to compile: return 0 then.
+ *            imports "env" "memory", "env" "table" and "env" "modules". The
+ *            table is the export __indirect_function_table of the CPU; the
+ *            slots are 4096 and up, so the host grows the table first when it
+ *            is too short (table.grow). The modules are a table of 4097
+ *            functions of the type of "f", which goes there too, at
+ *            slot - 4096. a64_init() calls jit() with two modules that need
+ *            relaxed SIMD and tail calls and may fail to compile: return 0
+ *            then. host/jit.mjs is all of this.
  */
 #define A64_RUN_STEP	1	/* flags: one instruction, for ptrace */
 
