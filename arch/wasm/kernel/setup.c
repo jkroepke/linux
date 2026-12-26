@@ -31,6 +31,21 @@ extern char __heap_base[];
 static unsigned long boot_ram_size;
 static unsigned long boot_initrd_start, boot_initrd_size;
 
+#ifdef CONFIG_SMP
+unsigned int wasm_weak_order __ro_after_init = 1;
+
+/* 0 / 0 is a NaN with the sign on x86, which keeps loads and stores in order */
+static void __init find_memory_order(void)
+{
+	volatile double zero = 0;
+	union { double d; u64 bits; } nan = { .d = zero / zero };
+
+	wasm_weak_order = !(nan.bits >> 63);
+}
+#else
+static void find_memory_order(void) { }
+#endif
+
 /*
  * The host calls this export before wasm_boot(). @ram is the size of the
  * linear memory that the kernel may use (from address 0; what is below the
@@ -76,6 +91,7 @@ void __init setup_arch(char **cmdline_p)
 	unsigned long image_end = PAGE_ALIGN((unsigned long)__heap_base);
 	u8 seed[32];
 
+	find_memory_order();
 	register_console(&wasm_early_console);
 	atomic_notifier_chain_register(&panic_notifier_list, &wasm_panic_block);
 	*cmdline_p = boot_command_line;
