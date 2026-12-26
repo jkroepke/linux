@@ -9,6 +9,15 @@
 #include <asm/traps.h>
 #include <asm/a64_cpu.h>
 
+static bool may_access(struct vm_area_struct *vma, unsigned int access)
+{
+	if (access == A64_WRITE)
+		return vma->vm_flags & VM_WRITE;
+	if (access == A64_EXEC)
+		return vma->vm_flags & VM_EXEC;
+	return vma->vm_flags & (VM_READ | VM_EXEC | VM_WRITE);
+}
+
 /*
  * Makes the page of @address present for @access (enum a64_access), as the fault
  * handler of a CPU would. Returns 0, or a signal with its code in @si_code.
@@ -37,20 +46,36 @@ int wasm_fault(unsigned long address, unsigned int access, struct pt_regs *regs,
 		flags |= FAULT_FLAG_INSTRUCTION;
 
 	perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS, 1, regs, address);
+
+	/* without the lock of the address space, that a thread on another CPU may hold */
+	vma = IS_ENABLED(CONFIG_SMP) && regs ? lock_vma_under_rcu(mm, address) : NULL;
+	if (vma) {
+		if (unlikely(!may_access(vma, access))) {
+			vma_end_read(vma);
+			*si_code = SEGV_ACCERR;
+			return SIGSEGV;
+		}
+		fault = handle_mm_fault(vma, address, flags | FAULT_FLAG_VMA_LOCK, regs);
+		if (!(fault & (VM_FAULT_RETRY | VM_FAULT_COMPLETED)))
+			vma_end_read(vma);
+		if (!(fault & VM_FAULT_RETRY))
+			goto done;
+		if (fault & VM_FAULT_MAJOR)
+			flags |= FAULT_FLAG_TRIED;
+		if (fault_signal_pending(fault, regs)) {
+			*si_code = 0;
+			return 0;
+		}
+	}
 retry:
 	vma = lock_mm_and_find_vma(mm, address, regs);
 	if (unlikely(!vma))
 		return SIGSEGV;
 
 	*si_code = SEGV_ACCERR;
-	if (access == A64_WRITE) {
-		if (unlikely(!(vma->vm_flags & VM_WRITE)))
-			goto bad_area;
-	} else if (access == A64_EXEC) {
-		if (unlikely(!(vma->vm_flags & VM_EXEC)))
-			goto bad_area;
-	} else if (unlikely(!(vma->vm_flags & (VM_READ | VM_EXEC | VM_WRITE)))) {
-		goto bad_area;
+	if (unlikely(!may_access(vma, access))) {
+		mmap_read_unlock(mm);
+		return SIGSEGV;
 	}
 
 	fault = handle_mm_fault(vma, address, flags, regs);
@@ -68,7 +93,7 @@ retry:
 		goto retry;
 	}
 	mmap_read_unlock(mm);
-
+done:
 	if (likely(!(fault & VM_FAULT_ERROR)))
 		return 0;
 	if (fault & VM_FAULT_OOM) {
@@ -83,9 +108,5 @@ retry:
 		return SIGBUS;
 	}
 	*si_code = SEGV_MAPERR;
-	return SIGSEGV;
-
-bad_area:
-	mmap_read_unlock(mm);
 	return SIGSEGV;
 }
