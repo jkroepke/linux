@@ -1982,6 +1982,13 @@ static inline bool movable_only_nodes(nodemask_t *nodes)
 #define pfn_to_nid(pfn)		(0)
 #endif
 
+#if defined(CONFIG_RAM_ON_DEMAND)
+/* there are no sections in FLATMEM: this is the step in which RAM is added */
+#define PAGES_PER_SECTION	MAX_ORDER_NR_PAGES
+#define PAGE_SECTION_MASK	(~(PAGES_PER_SECTION-1))
+#define SECTION_ALIGN_UP(pfn)	(((pfn) + PAGES_PER_SECTION - 1) & PAGE_SECTION_MASK)
+#endif
+
 #ifdef CONFIG_SPARSEMEM
 
 /*

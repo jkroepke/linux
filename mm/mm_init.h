@@ -57,7 +57,11 @@ static inline bool deferred_pages_enabled(void)
 	return static_branch_unlikely(&deferred_pages);
 }
 
+#ifdef CONFIG_RAM_ON_DEMAND
+bool deferred_grow_zone(struct zone *zone, unsigned int order);
+#else
 bool __init deferred_grow_zone(struct zone *zone, unsigned int order);
+#endif
 #else
 static inline bool deferred_pages_enabled(void)
 {
@@ -108,6 +112,12 @@ static inline void mminit_verify_zonelist(void)
 extern bool mirrored_kernelcore;
 bool memblock_has_mirror(void);
 void memblock_free_all(void);
+
+#ifdef CONFIG_RAM_ON_DEMAND
+void ram_on_demand_init(void);
+#else
+static inline void ram_on_demand_init(void) {}
+#endif
 
 void __meminit __init_single_page(struct page *page, unsigned long pfn,
 				unsigned long zone, int nid);

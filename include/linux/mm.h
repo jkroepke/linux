@@ -4358,6 +4358,29 @@ static inline unsigned long get_num_physpages(void)
  * free_area_init(max_zone_pfns);
  */
 void arch_zone_limits_init(unsigned long *max_zone_pfn);
+
+#ifdef CONFIG_RAM_ON_DEMAND
+/* free pages that the page allocator does not have yet */
+unsigned long ram_on_demand_left(void);
+/* how much of them the file cache may take */
+unsigned long ram_on_demand_cache_left(void);
+bool ram_on_demand_oom(unsigned int order);
+#else
+static inline bool ram_on_demand_oom(unsigned int order)
+{
+	return false;
+}
+
+static inline unsigned long ram_on_demand_left(void)
+{
+	return 0;
+}
+
+static inline unsigned long ram_on_demand_cache_left(void)
+{
+	return 0;
+}
+#endif
 unsigned long node_map_pfn_alignment(void);
 extern unsigned long absent_pages_in_range(unsigned long start_pfn,
 						unsigned long end_pfn);

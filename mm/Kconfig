@@ -1162,11 +1162,11 @@ config STACK_MAX_DEFAULT_SIZE_MB
 
 config DEFERRED_STRUCT_PAGE_INIT
 	bool "Defer initialisation of struct pages to kthreads"
-	depends on SPARSEMEM
+	depends on SPARSEMEM || RAM_ON_DEMAND
 	depends on !NEED_PER_CPU_KM
 	depends on 64BIT
 	depends on !KMSAN
-	select PADATA
+	select PADATA if !RAM_ON_DEMAND
 	help
 	  Ordinarily all struct pages are initialised during early boot in a
 	  single thread. On very large machines this can take a considerable
@@ -1175,6 +1175,20 @@ config DEFERRED_STRUCT_PAGE_INIT
 	  This has a potential performance impact on tasks running early in the
 	  lifetime of the system until these kthreads finish the
 	  initialisation.
+
+config RAM_ON_DEMAND
+	bool
+	depends on FLATMEM && 64BIT
+	select DEFERRED_STRUCT_PAGE_INIT
+	select ARCH_KEEP_MEMBLOCK
+	help
+	  For a virtual machine whose host backs memory when it is written:
+	  the struct pages of the RAM are never initialised ahead, but when
+	  an allocation finds no free page, a section at a time. RAM that
+	  nothing needs costs neither time at boot nor memory of the host.
+	  The RAM has a limit (ram= on the command line, vm.ram_limit) that
+	  can change while the machine runs. The memblock allocator must be
+	  bottom-up, so that nothing is reserved above the first sections.
 
 config PAGE_IDLE_FLAG
 	bool

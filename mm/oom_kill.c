@@ -37,6 +37,7 @@
 #include <linux/mempolicy.h>
 #include <linux/security.h>
 #include <linux/ptrace.h>
+#include <linux/pid_namespace.h>
 #include <linux/freezer.h>
 #include <linux/ftrace.h>
 #include <linux/ratelimit.h>
@@ -998,6 +999,30 @@ static int oom_kill_memcg_member(struct task_struct *task, void *message)
 	return 0;
 }
 
+/*
+ * The kubelet sets memory.oom.group: a container ends as a whole when one of
+ * its processes runs out of memory. Here a container is a PID namespace.
+ */
+static void oom_kill_container(struct task_struct *victim, const char *message)
+{
+	struct pid_namespace *ns;
+	struct task_struct *reaper;
+
+	if (!IS_ENABLED(CONFIG_RAM_ON_DEMAND) || IS_ENABLED(CONFIG_MEMCG))
+		return;
+	rcu_read_lock();
+	ns = task_active_pid_ns(victim);
+	if (ns && ns != &init_pid_ns) {
+		reaper = READ_ONCE(ns->child_reaper);
+		if (reaper && !same_thread_group(reaper, victim)) {
+			pr_err("%s: Killing process %d (%s), the first one of the container\n",
+				message, task_pid_nr(reaper), reaper->comm);
+			do_send_sig_info(SIGKILL, SEND_SIG_PRIV, reaper, PIDTYPE_TGID);
+		}
+	}
+	rcu_read_unlock();
+}
+
 static void oom_kill_process(struct oom_control *oc, const char *message)
 {
 	struct task_struct *victim = oc->chosen;
@@ -1032,7 +1057,10 @@ static void oom_kill_process(struct oom_control *oc, const char *message)
 	 */
 	oom_group = mem_cgroup_get_oom_group(victim, oc->memcg);
 
+	get_task_struct(victim);
 	__oom_kill_process(victim, message);
+	oom_kill_container(victim, message);
+	put_task_struct(victim);
 
 	/*
 	 * If necessary, kill all tasks in the selected memory cgroup.
@@ -1101,6 +1129,8 @@ bool out_of_memory(struct oom_control *oc)
 		return false;
 
 	if (!is_memcg_oom(oc)) {
+		if (oc->order >= 0 && ram_on_demand_oom(oc->order))
+			return true;
 		blocking_notifier_call_chain(&oom_notify_list, 0, &freed);
 		if (freed > 0 && !is_sysrq_oom(oc))
 			/* Got some memory back in the last second. */
