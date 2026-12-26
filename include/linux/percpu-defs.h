@@ -43,6 +43,9 @@
  * NOTE!  The sections for the DECLARE and for the DEFINE must match, lest
  * linkage errors occur due the compiler generating the wrong code to access
  * that section.
+ *
+ * wasm-ld has no linker script that puts the sections of 'sec' between
+ * __per_cpu_start and __per_cpu_end: here they are all one section.
  */
 #define __PCPU_ATTRS(sec)						\
 	__percpu __attribute__((section(PER_CPU_BASE_SECTION)))	\
