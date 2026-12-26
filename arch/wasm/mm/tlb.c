@@ -18,38 +18,113 @@
  * ASIDs. An address space gets one when it runs user code for the first
  * time, and keeps it for its life. When all 65535 are used, the emulator
  * drops all translations and a new generation starts with ASID 1: every
- * address space then gets a new one when it runs next. There is one CPU,
- * so nothing here needs a lock.
+ * address space then gets a new one when it runs next.
+ *
+ * Another CPU may run user code meanwhile, and it goes on under its old ASID.
+ * So an address space that is loaded there keeps the number, and no other one
+ * gets it in the new generation.
  */
 #define ASID_BITS	16
 #define ASID_MASK	((1UL << ASID_BITS) - 1)
 
 static unsigned long asid_generation = 1UL << ASID_BITS;
 static unsigned long asid_next = 1;
+#ifdef CONFIG_SMP
+static DEFINE_SPINLOCK(asid_lock);	/* loaded_id of all CPUs, too */
+static unsigned long asid_kept[NR_CPUS];
+
+static void keep_asids(void)
+{
+	int cpu;
+
+	for_each_online_cpu(cpu)
+		asid_kept[cpu] = cpu == smp_processor_id() ? 0 :
+				 wasm_pcpus[cpu].loaded_id & ASID_MASK;
+}
+
+static bool asid_is_kept(unsigned long asid)
+{
+	int cpu;
+
+	for_each_online_cpu(cpu)
+		if (asid_kept[cpu] == asid)
+			return true;
+	return false;
+}
+
+/* The id of the new generation for @old if a CPU has that one loaded, else 0 */
+static unsigned long kept_id(unsigned long old)
+{
+	unsigned long id = 0;
+	int cpu;
+
+	for_each_online_cpu(cpu) {
+		if (old && wasm_pcpus[cpu].loaded_id == old) {
+			id = asid_generation | (old & ASID_MASK);
+			WRITE_ONCE(wasm_pcpus[cpu].loaded_id, id);
+		}
+	}
+	return id;
+}
+
+/* No CPU uses an entry any more that was taken away (asm/uaccess.h) */
+static void wait_uaccess(void)
+{
+	int cpu;
+
+	for_each_online_cpu(cpu)
+		if (cpu != smp_processor_id())
+			while (__atomic_load_n(&wasm_pcpus[cpu].uaccess, __ATOMIC_SEQ_CST))
+				;
+}
+#define loaded_mm	(wasm_pcpu()->loaded_mm)
+#define loaded_id	(wasm_pcpu()->loaded_id)
+#else
 static struct mm_struct *loaded_mm;
 static unsigned long loaded_id;
+static inline void keep_asids(void) { }
+static inline bool asid_is_kept(unsigned long asid) { return false; }
+static inline unsigned long kept_id(unsigned long old) { return 0; }
+static inline void wait_uaccess(void) { }
+#endif
 
-static unsigned long new_asid(void)
+static unsigned long new_id(unsigned long old)
 {
-	if (asid_next > ASID_MASK) {
-		a64_flush_all();
-		asid_generation += 1UL << ASID_BITS;
-		asid_next = 1;
-	}
-	return asid_generation | asid_next++;
+	unsigned long id = kept_id(old);
+
+	if (id)
+		return id;
+	do {
+		if (asid_next > ASID_MASK) {
+			a64_flush_all();
+			asid_generation += 1UL << ASID_BITS;
+			asid_next = 1;
+			keep_asids();
+		}
+	} while (asid_is_kept(asid_next++));
+	return asid_generation | (asid_next - 1);
 }
 
 /* The address space of the user code that runs next */
 void wasm_mm_load(struct mm_struct *mm)
 {
-	unsigned long id = mm->context.id;
+	unsigned long id = READ_ONCE(mm->context.id);
 
-	if (likely(mm == loaded_mm && id == loaded_id))
+	if (likely(mm == loaded_mm && id == READ_ONCE(loaded_id)))
 		return;
-	if (unlikely((id ^ asid_generation) >> ASID_BITS))
-		mm->context.id = id = new_asid();
+#ifdef CONFIG_SMP
+	spin_lock(&asid_lock);
+	id = mm->context.id;
+#endif
+	if (unlikely((id ^ asid_generation) >> ASID_BITS)) {
+		id = new_id(id);
+		WRITE_ONCE(mm->context.id, id);
+	}
 	loaded_mm = mm;
-	loaded_id = id;
+	WRITE_ONCE(loaded_id, id);
+#ifdef CONFIG_SMP
+	spin_unlock(&asid_lock);
+#endif
 	a64_set_space(__pa(mm->pgd), id & ASID_MASK);
 }
 
@@ -59,20 +134,21 @@ void wasm_tlb_forget(void)
 	loaded_mm = NULL;
 }
 
-/* The ASID of @mm if the emulator can have translations of it */
+/*
+ * The ASID of @mm if the emulator can have translations of it. One of an old
+ * generation counts: another CPU may have it loaded.
+ */
 static inline bool mm_asid(struct mm_struct *mm, u32 *asid)
 {
-	unsigned long id = mm->context.id;
-
-	if ((id ^ asid_generation) >> ASID_BITS)
-		return false;
-	*asid = id & ASID_MASK;
-	return true;
+	smp_mb();	/* a CPU that gives it an ASID now sees the new entries */
+	*asid = READ_ONCE(mm->context.id) & ASID_MASK;
+	return *asid;
 }
 
 void flush_tlb_all(void)
 {
 	a64_flush_all();
+	wait_uaccess();
 }
 
 void flush_tlb_mm(struct mm_struct *mm)
@@ -81,6 +157,7 @@ void flush_tlb_mm(struct mm_struct *mm)
 
 	if (mm_asid(mm, &asid))
 		a64_flush_asid(asid);
+	wait_uaccess();
 }
 
 void wasm_flush_range(struct mm_struct *mm, unsigned long start, unsigned long end)
@@ -89,6 +166,7 @@ void wasm_flush_range(struct mm_struct *mm, unsigned long start, unsigned long e
 
 	if (mm_asid(mm, &asid))
 		a64_flush_range(asid, start, end);
+	wait_uaccess();
 }
 
 void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)

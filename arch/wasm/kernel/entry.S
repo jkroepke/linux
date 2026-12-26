@@ -16,6 +16,41 @@
 	.functype	wasm_resume_stack () -> (i64)
 	.functype	wasm_task_entry () -> ()
 
+#ifdef CONFIG_SMP
+	.globaltype	wasm_this_cpu, i64
+	.globl		wasm_this_cpu
+wasm_this_cpu:
+
+	.functype	wasm_pcpu_of (i32) -> (i64)
+	.functype	wasm_secondary_stack () -> (i64)
+	.functype	wasm_start_secondary () -> ()
+
+/* The entry of another CPU, in its own instance: on the stack of its idle task */
+	.section	.text.wasm_secondary,"",@
+	.globl	wasm_secondary
+	.type	wasm_secondary,@function
+wasm_secondary:
+	.functype	wasm_secondary (i32) -> ()
+	local.get	0
+	call	wasm_pcpu_of
+	global.set	wasm_this_cpu
+	call	wasm_secondary_stack
+	global.set	__stack_pointer
+	call	wasm_start_secondary
+	end_function
+
+/* Called by the host before everything else on CPU 0 */
+	.section	.text.wasm_cpu0,"",@
+	.globl	wasm_cpu0
+	.type	wasm_cpu0,@function
+wasm_cpu0:
+	.functype	wasm_cpu0 () -> ()
+	i32.const	0
+	call	wasm_pcpu_of
+	global.set	wasm_this_cpu
+	end_function
+#endif
+
 	.section	.text.wasm_get_sp,"",@
 	.globl	wasm_get_sp
 	.type	wasm_get_sp,@function

@@ -25,6 +25,11 @@ WASM_CPU(a64_flush_asid) void a64_flush_asid(u32 asid);
 WASM_CPU(a64_flush_range) void a64_flush_range(u32 asid, u64 start, u64 end);
 WASM_CPU(a64_code_changed) void a64_code_changed(u32 start, u32 end);
 
+#ifdef CONFIG_SMP
+#include <asm/pcpu.h>
+#define wasm_cpu_info	(wasm_pcpu()->info)
+#else
 extern struct a64_info *wasm_cpu_info;
+#endif
 
 #endif

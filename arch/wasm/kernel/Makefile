@@ -15,7 +15,8 @@ obj-$(CONFIG_HVC_WASM) += console.o
 obj-y += vdso.o
 VDSO_LD := $(subst wasm-ld,ld.lld,$(LD))
 VDSO_CFLAGS := --target=aarch64-linux-gnu -O2 -ffreestanding -fPIC -fno-stack-protector \
-	-fno-asynchronous-unwind-tables -fno-unwind-tables -mgeneral-regs-only -ffixed-x18 -Wall
+	-fno-asynchronous-unwind-tables -fno-unwind-tables -mgeneral-regs-only -ffixed-x18 -Wall \
+	$(if $(CONFIG_SMP),-DCONFIG_SMP)
 VDSO_LDFLAGS := -shared -Bsymbolic --hash-style=both --build-id=none -z max-page-size=4096 \
 	-soname=linux-vdso.so.1
 
@@ -33,3 +34,4 @@ $(obj)/vdso-image.h: $(obj)/vdso.so FORCE
 $(obj)/vdso.o: $(obj)/vdso-image.h
 targets += vdso.so vdso-image.h
 clean-files += vdso.so.o
+obj-$(CONFIG_SMP) += smp.o
