@@ -27,6 +27,7 @@ struct wasm_pcpu {
 	struct mm_struct *loaded_mm;
 	unsigned long loaded_id;
 	unsigned long long last_yield;
+	unsigned int fence;		/* see __smp_mb() */
 } __attribute__((aligned(128)));
 
 extern struct wasm_pcpu wasm_pcpus[];

@@ -64,9 +64,13 @@ command line, at most `NR_CPUS`). What is different from other ports:
   that the host writes once.
 - All calls of devices run in the worker of CPU 0, the others wait for them.
 
-A CPU of the host with weak memory ordering (Arm) must have the atomic
-instructions of Armv8.1 (LSE): with them, every atomic operation is a full
-barrier.
+A computer with weak memory ordering (Arm) must have the atomic instructions of
+Armv8.1 (LSE) for more than one CPU: only with them is an atomic operation that
+returns a value a full barrier, as `Documentation/atomic_t.txt` asks. A compare
+and exchange that fails is none in either case, so the barriers beside atomic
+operations are real ones there (`asm/barrier.h`). wasm does not tell whether the
+computer has LSE. Every Mac and every Arm computer with Windows 11 has it, a
+Raspberry Pi 4 has not: tabernetes gives a node one CPU where it cannot know.
 
 ## Build it
 
