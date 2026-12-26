@@ -59,6 +59,13 @@ static inline u64 counter(void)
 	return v;
 }
 
+/* with one CPU, a program never runs while the kernel is in the middle of an update */
+#ifdef CONFIG_SMP
+#define rmb()	asm volatile("dmb ishld" : : : "memory")
+#else
+#define rmb()	asm volatile("" : : : "memory")
+#endif
+
 static inline void read_clock(unsigned int c, struct timespec *ts)
 {
 	const volatile struct wasm_vdso_data *d = &_vdso_data;
@@ -66,8 +73,8 @@ static inline void read_clock(unsigned int c, struct timespec *ts)
 	u32 seq;
 
 	do {
-		/* one CPU: the kernel is not in the middle of an update */
-		seq = d->seq;
+		seq = d->seq & ~1U;
+		rmb();
 		sec = d->ts[c].sec;
 		ns = d->ts[c].nsec;
 		if (c < WASM_VDSO_REALTIME_COARSE) {
@@ -75,6 +82,7 @@ static inline void read_clock(unsigned int c, struct timespec *ts)
 			      (c == WASM_VDSO_RAW ? d->raw_mult : d->mult);
 			ns >>= d->shift;
 		}
+		rmb();
 	} while (seq != d->seq);
 
 	if (ns >= NSEC_PER_SEC) {

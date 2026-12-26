@@ -7,3 +7,7 @@
 
 /* the end of the read-only data: see sections-head.c */
 char __end_rodata[0] __attribute__((section(".rodata..wasm_end"), used, aligned(1)));
+
+#ifdef CONFIG_SMP
+char __per_cpu_end[0] __attribute__((section(".data..percpu"), used, aligned(1)));
+#endif

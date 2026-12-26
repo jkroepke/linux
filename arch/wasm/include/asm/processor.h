@@ -31,9 +31,19 @@ struct thread_struct {
 	/* of the last fault, for the signal frame */
 	unsigned long	fault_address;
 	unsigned long	fault_code;
+#ifdef CONFIG_SMP
+	/* the CPU that has the stack of the engine, -1: none */
+	int		stack_cpu;
+	/* another CPU may go on with kthread_fn, or with user code, on a new stack */
+	bool		movable;
+#endif
 };
 
 #define INIT_THREAD { }
+#ifdef CONFIG_SMP
+#define wasm_task_movable(p)	((p)->thread.stack_cpu < 0 || READ_ONCE((p)->thread.movable))
+int wasm_spread(void);
+#endif
 
 #define arch_kthread_restarted()	(current->thread.restarted)
 

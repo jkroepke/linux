@@ -207,6 +207,48 @@ static inline pte_t pte_swp_clear_exclusive(pte_t pte)
 	return pte;
 }
 
+#ifdef CONFIG_SMP
+/* another CPU may set the accessed and dirty bits at any time */
+#define __HAVE_ARCH_PTEP_GET_AND_CLEAR
+static inline pte_t ptep_get_and_clear(struct mm_struct *mm, unsigned long addr,
+				       pte_t *ptep)
+{
+	return __pte(__atomic_exchange_n(&pte_val(*ptep), 0, __ATOMIC_SEQ_CST));
+}
+
+#define __HAVE_ARCH_PTEP_SET_WRPROTECT
+static inline void ptep_set_wrprotect(struct mm_struct *mm, unsigned long addr,
+				      pte_t *ptep)
+{
+	__atomic_fetch_and(&pte_val(*ptep), ~_PAGE_WRITE, __ATOMIC_SEQ_CST);
+}
+
+#define __HAVE_ARCH_PTEP_TEST_AND_CLEAR_YOUNG
+static inline bool ptep_test_and_clear_young(struct vm_area_struct *vma,
+					     unsigned long addr, pte_t *ptep)
+{
+	return __atomic_fetch_and(&pte_val(*ptep), ~_PAGE_ACCESSED,
+				  __ATOMIC_SEQ_CST) & _PAGE_ACCESSED;
+}
+
+#define __HAVE_ARCH_PTEP_SET_ACCESS_FLAGS
+static inline int ptep_set_access_flags(struct vm_area_struct *vma,
+					unsigned long addr, pte_t *ptep,
+					pte_t entry, int dirty)
+{
+	unsigned long old = pte_val(*ptep);
+
+	if (old == pte_val(entry))
+		return 0;
+	while (!__atomic_compare_exchange_n(&pte_val(*ptep), &old,
+					    pte_val(entry) | (old & (_PAGE_ACCESSED | _PAGE_DIRTY)),
+					    false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+		;
+	flush_tlb_fix_spurious_fault(vma, addr, ptep);
+	return 1;
+}
+#endif
+
 void paging_init(void);
 
 #endif /* !__ASSEMBLER__ */

@@ -23,6 +23,10 @@ if grep -q '^CONFIG_WASM_SNAPSHOT=y' include/config/auto.conf; then
 	snapshot=--export=wasm_resume
 fi
 
+if grep -q "^CONFIG_SMP=y" include/config/auto.conf; then
+	snapshot="${snapshot} --export=wasm_secondary --export=wasm_cpu0 --export=wasm_host_calls"
+fi
+
 libs=
 for lib in ${KBUILD_VMLINUX_LIBS}; do
 	libs="${libs} ${lib}"
@@ -46,5 +50,5 @@ ${LD} -o vmlinux.wasm64 -mwasm64 \
 
 ${WASM_OPT} --memory64-lowering --table64-lowering ${WASM_OPT_FLAGS} \
 	--enable-memory64 --enable-bulk-memory --enable-mutable-globals \
-	--enable-sign-ext --enable-nontrapping-float-to-int \
+	--enable-threads --enable-sign-ext --enable-nontrapping-float-to-int \
 	-g -o vmlinux.wasm vmlinux.wasm64
