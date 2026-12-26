@@ -253,6 +253,7 @@ static unsigned long node_dirtyable_memory(struct pglist_data *pgdat)
 
 		nr_pages += zone_page_state(zone, NR_FREE_PAGES);
 	}
+	nr_pages += ram_on_demand_cache_left();
 
 	/*
 	 * Pages reserved for the kernel should not be considered
@@ -317,7 +318,7 @@ static unsigned long global_dirtyable_memory(void)
 {
 	unsigned long x;
 
-	x = global_zone_page_state(NR_FREE_PAGES);
+	x = global_zone_page_state(NR_FREE_PAGES) + ram_on_demand_cache_left();
 	/*
 	 * Pages reserved for the kernel should not be considered
 	 * dirtyable, to prevent a situation where reclaim has to

@@ -1101,6 +1101,8 @@ bool out_of_memory(struct oom_control *oc)
 		return false;
 
 	if (!is_memcg_oom(oc)) {
+		if (oc->order >= 0 && ram_on_demand_oom(oc->order))
+			return true;
 		blocking_notifier_call_chain(&oom_notify_list, 0, &freed);
 		if (freed > 0 && !is_sysrq_oom(oc))
 			/* Got some memory back in the last second. */

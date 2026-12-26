@@ -275,7 +275,8 @@ const char * const migratetype_names[MIGRATE_TYPES] = {
 
 int min_free_kbytes = 1024;
 int user_min_free_kbytes = -1;
-static int watermark_boost_factor __read_mostly = 15000;
+/* the boost is for compaction, and it would reclaim although there is RAM left */
+static int watermark_boost_factor __read_mostly = IS_ENABLED(CONFIG_RAM_ON_DEMAND) ? 0 : 15000;
 static int watermark_scale_factor = 10;
 int defrag_mode;
 
@@ -319,7 +320,7 @@ DEFINE_STATIC_KEY_TRUE(deferred_pages);
  * disables this call. This is why we have refdata wrapper to avoid warning,
  * and to ensure that the function body gets unloaded.
  */
-static bool __ref
+static bool __ref noinline
 _deferred_grow_zone(struct zone *zone, unsigned int order)
 {
 	return deferred_grow_zone(zone, order);

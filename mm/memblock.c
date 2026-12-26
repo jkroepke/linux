@@ -911,12 +911,19 @@ int __init_memblock memblock_remove(phys_addr_t base, phys_addr_t size)
 	return memblock_remove_range(&memblock.memory, base, size);
 }
 
+/*
+ * With RAM on demand, memblock says which RAM the page allocator does not have
+ * yet: what it gets from here must not come a second time.
+ */
+#define MEMBLOCK_KEEPS_FREED \
+	(IS_ENABLED(CONFIG_ARCH_KEEP_MEMBLOCK) && !IS_ENABLED(CONFIG_RAM_ON_DEMAND))
+
 static unsigned long __free_reserved_area(phys_addr_t start, phys_addr_t end,
 					  int poison)
 {
 	unsigned long pages = 0, pfn;
 
-	if (deferred_pages_enabled()) {
+	if (deferred_pages_enabled() && !IS_ENABLED(CONFIG_RAM_ON_DEMAND)) {
 		WARN(1, "Cannot free reserved memory because of deferred initialization of the memory map");
 		return 0;
 	}
@@ -965,7 +972,7 @@ unsigned long free_reserved_area(void *start, void *end, int poison, const char 
 		end_pa = __pa(end - 1) + 1;
 	}
 
-	if (IS_ENABLED(CONFIG_ARCH_KEEP_MEMBLOCK)) {
+	if (MEMBLOCK_KEEPS_FREED) {
 		if (start_pa < end_pa)
 			memblock_remove_range(&memblock.reserved,
 					      start_pa, end_pa - start_pa);
@@ -1012,7 +1019,7 @@ int __init_memblock memblock_phys_free(phys_addr_t base, phys_addr_t size)
 
 	kmemleak_free_part_phys(base, size);
 
-	if (!slab_is_available() || IS_ENABLED(CONFIG_ARCH_KEEP_MEMBLOCK))
+	if (!slab_is_available() || MEMBLOCK_KEEPS_FREED)
 		ret = memblock_remove_range(&memblock.reserved, base, size);
 
 	if (slab_is_available())
@@ -2468,6 +2475,7 @@ void __init memblock_free_all(void)
 	memblock_clear_kho_noprsrv_only();
 	pages = free_low_memory_core_early();
 	totalram_pages_add(pages);
+	ram_on_demand_init();
 }
 
 /* Keep a table to reserve named memory */

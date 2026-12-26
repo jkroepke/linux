@@ -1356,6 +1356,12 @@ static void __init calc_nr_kernel_pages(void)
 			nr_kernel_pages += end_pfn - start_pfn;
 		}
 	}
+	/*
+	 * It sizes the hash tables, which are written at boot. Most machines
+	 * use little of the RAM that they may have.
+	 */
+	if (IS_ENABLED(CONFIG_RAM_ON_DEMAND))
+		nr_kernel_pages = min(nr_kernel_pages, SZ_256M >> PAGE_SHIFT);
 }
 
 static void __init calculate_node_totalpages(struct pglist_data *pgdat,
@@ -2009,6 +2015,19 @@ static void __init deferred_free_pages(unsigned long pfn,
 		return;
 	}
 
+	/* a page at a time would merge them one by one */
+	if (IS_ENABLED(CONFIG_RAM_ON_DEMAND)) {
+		while (nr_pages) {
+			unsigned int order = min(__ffs(pfn), __fls(nr_pages));
+
+			order = min(order, MAX_PAGE_ORDER);
+			__free_pages_core(pfn_to_page(pfn), order, MEMINIT_EARLY);
+			pfn += 1UL << order;
+			nr_pages -= 1UL << order;
+		}
+		return;
+	}
+
 	/* Accept chunks smaller than MAX_PAGE_ORDER upfront */
 	accept_memory(PFN_PHYS(pfn), nr_pages * PAGE_SIZE);
 
@@ -2016,6 +2035,7 @@ static void __init deferred_free_pages(unsigned long pfn,
 		__free_pages_core(page + i, 0, MEMINIT_EARLY);
 }
 
+#ifndef CONFIG_RAM_ON_DEMAND
 /* Completion tracking for deferred_init_memmap() threads */
 static atomic_t pgdat_init_n_undone __initdata;
 static __initdata DECLARE_COMPLETION(pgdat_init_all_done_comp);
@@ -2025,6 +2045,8 @@ static inline void __init pgdat_init_report_one_done(void)
 	if (atomic_dec_and_test(&pgdat_init_n_undone))
 		complete(&pgdat_init_all_done_comp);
 }
+
+#endif
 
 /*
  * Initialize struct pages.  We minimize pfn page lookups and scheduler checks
@@ -2095,6 +2117,7 @@ deferred_init_memmap_chunk(unsigned long start_pfn, unsigned long end_pfn,
 	return nr_pages;
 }
 
+#ifndef CONFIG_RAM_ON_DEMAND
 static void __init
 deferred_init_memmap_job(unsigned long start_pfn, unsigned long end_pfn,
 			 void *arg)
@@ -2233,6 +2256,228 @@ bool __init deferred_grow_zone(struct zone *zone, unsigned int order)
 	return nr_pages > 0;
 }
 
+#else /* CONFIG_RAM_ON_DEMAND */
+
+/* The RAM ends here now, and the page allocator does not have so many free pages below it. */
+static unsigned long ram_end_pfn, ram_left;
+static unsigned long ram_limit = ULONG_MAX; /* bytes: ram= and vm.ram_limit */
+
+unsigned long ram_on_demand_left(void)
+{
+	return READ_ONCE(ram_left);
+}
+
+/*
+ * The pfn where RAM of @bytes ends: the struct pages of what is above it are
+ * reserved too, but never written, so they do not count.
+ */
+static unsigned long ram_end(unsigned long bytes)
+{
+	unsigned long max = pgdat_end_pfn(NODE_DATA(0)), pages = min(bytes >> PAGE_SHIFT, max);
+
+	return min(max, pages + PFN_UP((max - pages) * sizeof(struct page)));
+}
+
+/*
+ * Lets the RAM end at @end, or where the pages end that the page allocator has.
+ * Returns how many pages it has too many.
+ */
+static unsigned long ram_on_demand_set(unsigned long end)
+{
+	pg_data_t *pgdat = NODE_DATA(0);
+	struct zone *zone = &pgdat->node_zones[ZONE_NORMAL];
+	unsigned long flags, first;
+	long more;
+
+	pgdat_resize_lock(pgdat, &flags);
+	/* the memory above the first deferred page is all free */
+	first = pgdat->first_deferred_pfn;
+	more = max(end, first) - ram_end_pfn;
+	ram_end_pfn += more;
+	ram_left += more;
+	atomic_long_add(more, &zone->managed_pages);
+	totalram_pages_add(more);
+	pgdat_resize_unlock(pgdat, &flags);
+	return end < first ? first - end : 0;
+}
+
+/* After memblock_free_all(), which counted the deferred pages as RAM */
+void __init ram_on_demand_init(void)
+{
+	pg_data_t *pgdat = NODE_DATA(0);
+	phys_addr_t start, end;
+	u64 i;
+
+	if (pgdat->first_deferred_pfn == ULONG_MAX) {
+		static_branch_disable(&deferred_pages);
+		return;
+	}
+	for_each_free_mem_range(i, NUMA_NO_NODE, MEMBLOCK_NONE, &start, &end, NULL) {
+		unsigned long pfn = max(PFN_UP(start), pgdat->first_deferred_pfn);
+
+		if (pfn < PFN_DOWN(end))
+			ram_left += PFN_DOWN(end) - pfn;
+	}
+	atomic_long_add(ram_left, &pgdat->node_zones[ZONE_NORMAL].managed_pages);
+	ram_end_pfn = pgdat_end_pfn(pgdat);
+	/* pages that are too many stay until vm.ram_limit is set */
+	ram_on_demand_set(ram_end(ram_limit));
+}
+
+static int __init early_ram(char *p)
+{
+	ram_limit = memparse(p, &p);
+	return 0;
+}
+early_param("ram", early_ram);
+
+/*
+ * The file cache would take all RAM in time, and the host does not get it back.
+ * It may fill the first 256 MiB. With more RAM in use, cache that nobody maps
+ * goes first while it is more than half of that.
+ */
+#define RAM_CACHE_PAGES	(SZ_256M >> PAGE_SHIFT)
+
+unsigned long ram_on_demand_cache_left(void)
+{
+	unsigned long used = READ_ONCE(NODE_DATA(0)->first_deferred_pfn);
+
+	return used < RAM_CACHE_PAGES ? min(ram_on_demand_left(), RAM_CACHE_PAGES - used) : 0;
+}
+
+static bool ram_on_demand_drop_cache(unsigned long used)
+{
+	return used >= RAM_CACHE_PAGES &&
+	       global_node_page_state(NR_ACTIVE_FILE) + global_node_page_state(NR_INACTIVE_FILE) >
+	       global_node_page_state(NR_FILE_MAPPED) + used / 2;
+}
+
+/*
+ * An allocation found no free page: adds the next section of RAM, or more for
+ * a larger @order. Returns false when all RAM is in use. The functions that it
+ * calls are __init: the architecture must not free them.
+ */
+static bool __ref ram_on_demand_grow(struct zone *zone, unsigned int order)
+{
+	pg_data_t *pgdat = zone->zone_pgdat;
+	unsigned long first = READ_ONCE(pgdat->first_deferred_pfn);
+	unsigned long spfn, epfn, flags, nr_pages = 0;
+
+	if (first >= READ_ONCE(ram_end_pfn))
+		return false;
+
+	pgdat_resize_lock(pgdat, &flags);
+	/* somebody else added pages while we waited for the lock */
+	if (first != pgdat->first_deferred_pfn) {
+		pgdat_resize_unlock(pgdat, &flags);
+		return true;
+	}
+	for (spfn = first; spfn < ram_end_pfn && nr_pages < SECTION_ALIGN_UP(1UL << order); spfn = epfn) {
+		epfn = min(SECTION_ALIGN_UP(spfn + 1), ram_end_pfn);
+		nr_pages += deferred_init_memmap_chunk(spfn, epfn, zone, false);
+	}
+	pgdat->first_deferred_pfn = spfn;
+	/* they count as RAM since the boot */
+	atomic_long_sub(nr_pages, &zone->managed_pages);
+	WRITE_ONCE(ram_left, ram_left - nr_pages);
+	pgdat_resize_unlock(pgdat, &flags);
+
+	return nr_pages > 0;
+}
+
+bool deferred_grow_zone(struct zone *zone, unsigned int order)
+{
+	return !ram_on_demand_drop_cache(READ_ONCE(zone->zone_pgdat->first_deferred_pfn)) &&
+	       ram_on_demand_grow(zone, order);
+}
+
+/* Before the OOM killer: RAM is left when reclaim did not get the cache that should go first. */
+bool ram_on_demand_oom(unsigned int order)
+{
+	return ram_on_demand_grow(&NODE_DATA(0)->node_zones[ZONE_NORMAL], order);
+}
+
+#ifdef CONFIG_SYSCTL
+/* The pages that a lower limit took back from the page allocator, private: the order */
+static LIST_HEAD(ram_taken);
+static unsigned long nr_ram_taken;
+
+static int ram_take(unsigned long nr)
+{
+	unsigned int order = MAX_PAGE_ORDER;
+	struct page *page;
+
+	while (nr_ram_taken > nr) {
+		page = list_first_entry(&ram_taken, struct page, lru);
+		list_del(&page->lru);
+		order = page_private(page);
+		set_page_private(page, 0);
+		nr_ram_taken -= 1UL << order;
+		adjust_managed_page_count(page, 1L << order);
+		__free_pages(page, order);
+	}
+	/* free blocks first, then single pages, for which file cache goes */
+	while (nr_ram_taken < nr) {
+		order = min(order, __fls(nr - nr_ram_taken));
+		page = alloc_pages(__GFP_NOWARN | (order ? __GFP_HIGHMEM : GFP_HIGHUSER | __GFP_RETRY_MAYFAIL), order);
+		if (!page) {
+			if (!order)
+				return -EBUSY;
+			order--;
+			continue;
+		}
+		set_page_private(page, order);
+		list_add(&page->lru, &ram_taken);
+		nr_ram_taken += 1UL << order;
+		adjust_managed_page_count(page, -(1L << order));
+		cond_resched();
+	}
+	return 0;
+}
+
+static int ram_limit_handler(const struct ctl_table *table, int write,
+			     void *buffer, size_t *lenp, loff_t *ppos)
+{
+	static DEFINE_MUTEX(mutex);
+	unsigned long bytes, taken;
+	struct ctl_table t = *table;
+	int ret;
+
+	guard(mutex)(&mutex);
+	bytes = min(ram_limit, PFN_PHYS(pgdat_end_pfn(NODE_DATA(0))));
+	t.data = &bytes;
+	ret = proc_doulongvec_minmax(&t, write, buffer, lenp, ppos);
+	if (ret || !write)
+		return ret;
+	taken = nr_ram_taken;
+	ret = ram_take(ram_on_demand_set(ram_end(bytes)));
+	if (ret) {
+		ram_take(taken);
+		ram_on_demand_set(ram_end(ram_limit));
+		return ret;
+	}
+	ram_limit = bytes;
+	/* the watermarks */
+	return init_per_zone_wmark_min();
+}
+
+static const struct ctl_table ram_sysctl_table[] = {
+	{
+		.procname	= "ram_limit",
+		.maxlen		= sizeof(unsigned long),
+		.mode		= 0600,
+		.proc_handler	= ram_limit_handler,
+	},
+};
+
+static int __init ram_sysctl_init(void)
+{
+	register_sysctl_init("vm", ram_sysctl_table);
+	return 0;
+}
+late_initcall(ram_sysctl_init);
+#endif
+#endif /* CONFIG_RAM_ON_DEMAND */
 #endif /* CONFIG_DEFERRED_STRUCT_PAGE_INIT */
 
 #ifdef CONFIG_CMA
@@ -2297,7 +2542,7 @@ void __init page_alloc_init_late(void)
 	struct zone *zone;
 	int nid;
 
-#ifdef CONFIG_DEFERRED_STRUCT_PAGE_INIT
+#if defined(CONFIG_DEFERRED_STRUCT_PAGE_INIT) && !defined(CONFIG_RAM_ON_DEMAND)
 
 	/* There will be num_node_state(N_MEMORY) threads */
 	atomic_set(&pgdat_init_n_undone, num_node_state(N_MEMORY));
