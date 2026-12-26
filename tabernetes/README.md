@@ -36,6 +36,7 @@ Every push of a changed kernel makes a release
 | `arch/wasm/include/asm/a64_cpu.h` | the contract with the CPU emulator, the same file as in tabernetes |
 | `fs/tabfs` | the file systems of a pod: images and volumes |
 | `drivers/net/wasm_net.c`, `drivers/tty/hvc/hvc_wasm_pod.c` | the network and the control line of the pod |
+| `mm/mm_init.c` (`CONFIG_RAM_ON_DEMAND`) | RAM that costs nothing until a program needs it, with a limit that can change (`ram=`, `vm.ram_limit`) |
 
 ## Build it
 

@@ -81,6 +81,8 @@ void __init setup_arch(char **cmdline_p)
 
 	setup_initial_init_mm(_stext, _etext, _edata, (void *)image_end);
 
+	/* from below: the host backs a page of the RAM once it is written */
+	memblock_set_bottom_up(true);
 	memblock_add(0, boot_ram_size);
 	memblock_reserve(0, image_end);
 #ifdef CONFIG_BLK_DEV_INITRD
