@@ -4,8 +4,8 @@
 #   docker build -f tabernetes/Dockerfile --output type=local,dest=out .
 #
 # writes to out/kernel what a pod needs (vmlinux.wasm and the licenses), the
-# larger kernel of a Kubernetes node in the browser (node/vmlinux.wasm), and to
-# out/debug the configurations.
+# larger kernel of a Kubernetes node in the browser (node/vmlinux.wasm), which
+# runs on up to four CPUs, and to out/debug the configurations.
 ARG KERNEL_IMAGE=mirror.gcr.io/library/ubuntu:26.04
 
 FROM --platform=$BUILDPLATFORM ${KERNEL_IMAGE} AS build
@@ -42,7 +42,7 @@ RUN set -eux; \
     cp /build/pod/.config /out/debug/config; \
     # what uname -r says, for kubectl get nodes
     cp /build/pod/include/config/kernel.release /out/kernel/licenses/linux-release.txt; \
-    build node pod.config node.config; \
+    build node pod.config node.config smp.config; \
     cp /build/node/vmlinux.wasm /out/kernel/node/vmlinux.wasm; \
     cp /build/node/.config /out/debug/config-node; \
     # Linux is GPL-2.0 with the syscall note: its license goes with it.
@@ -51,10 +51,11 @@ RUN set -eux; \
     rm -rf /build
 # the engine of Node.js (V8, as in Chrome) takes it, and what the host calls is there
 RUN node -e ' \
-    for (const file of ["vmlinux.wasm", "node/vmlinux.wasm"]) { \
+    const smp = ["wasm_cpu0", "wasm_secondary", "wasm_host_calls"]; \
+    for (const [file, more] of [["vmlinux.wasm", []], ["node/vmlinux.wasm", smp]]) { \
     const m = new WebAssembly.Module(require("fs").readFileSync("/out/kernel/" + file)); \
     const have = new Set(WebAssembly.Module.exports(m).map((e) => e.name)); \
-    const missing = ["wasm_boot_params", "wasm_boot", "wasm_resume", "wasm_task_entry", "wasm_irq_pending"].filter((n) => !have.has(n)); \
+    const missing = ["wasm_boot_params", "wasm_boot", "wasm_resume", "wasm_task_entry", "wasm_irq_pending", ...more].filter((n) => !have.has(n)); \
     if (missing.length) throw new Error(file + " does not export " + missing); \
     const memory = WebAssembly.Module.imports(m).find((i) => i.kind === "memory"); \
     if (memory?.module !== "env") throw new Error(file + " does not import env.memory"); \
