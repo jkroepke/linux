@@ -145,12 +145,31 @@ static const char *const hwcap2_str[64] = {
 	"rpres",
 };
 
-/* like arm64, which programs parse (the features, the implementer) */
+/* the release of the program that runs this machine: a number, as 2.3.0 */
+static char host_release[32] __ro_after_init;
+
+static int __init wasm_release_setup(char *s)
+{
+	strscpy(host_release, s);
+	return 0;
+}
+early_param("wasm.release", wasm_release_setup);
+
+/*
+ * Like arm64, which programs parse, but with names for lscpu: the vendor, the
+ * model and the release. It takes either them or the numbers of arm64 ("CPU
+ * implementer" and "CPU revision"), a block with both is two kinds of CPUs for
+ * it. "implementer" is for gcc: without one, -march=native ignores the features.
+ */
 static int show_cpuinfo(struct seq_file *m, void *v)
 {
 	int i;
 
 	seq_printf(m, "processor\t: %ld\n", (long)v - 1);
+	seq_puts(m, "vendor_id\t: jkroepke\n");
+	seq_puts(m, "model name\t: tabernetes\n");
+	if (host_release[0])
+		seq_printf(m, "revision\t: %s\n", host_release);
 	seq_puts(m, "BogoMIPS\t: 2000.00\n");
 	seq_puts(m, "Features\t:");
 	for (i = 0; i < 64; i++)
@@ -160,12 +179,13 @@ static int show_cpuinfo(struct seq_file *m, void *v)
 		if ((wasm_elf_hwcap2 >> i & 1) && hwcap2_str[i])
 			seq_printf(m, " %s", hwcap2_str[i]);
 	seq_puts(m, "\n");
-	/* no implementer of Arm: an emulator in WebAssembly */
-	seq_puts(m, "CPU implementer\t: 0x00\n");
+	seq_puts(m, "implementer\t: 0x00\n");
 	seq_puts(m, "CPU architecture: 8\n");
 	seq_puts(m, "CPU variant\t: 0x0\n");
 	seq_puts(m, "CPU part\t: 0x000\n");
-	seq_puts(m, "CPU revision\t: 0\n\n");
+	if (!host_release[0])
+		seq_puts(m, "CPU revision\t: 0\n");
+	seq_puts(m, "\n");
 	return 0;
 }
 
