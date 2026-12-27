@@ -59,6 +59,29 @@ do {									\
 #define __smp_mb__before_atomic()	__smp_rmb()
 #define __smp_mb__after_atomic()	__smp_rmb()
 #define smp_mb__after_spinlock()	__smp_rmb()
+
+/*
+ * A CPU is a thread of the browser, and the thread of the CPU that this one
+ * waits for may not run: on a busy computer, or because this CPU has just
+ * taken its core. So a wait that lasts gives the core back in between.
+ */
+#define WASM_SPINS	1000
+void wasm_spin_nap(void);
+#define smp_cond_load_relaxed(ptr, cond_expr)				\
+({									\
+	__typeof__(ptr) __PTR = (ptr);					\
+	__unqual_scalar_typeof(*ptr) VAL;				\
+	unsigned int __spins = 0;					\
+	for (;;) {							\
+		VAL = READ_ONCE(*__PTR);				\
+		if (cond_expr)						\
+			break;						\
+		cpu_relax();						\
+		if (++__spins >= WASM_SPINS)				\
+			wasm_spin_nap();				\
+	}								\
+	(__typeof__(*ptr))VAL;						\
+})
 #endif
 #include <asm-generic/barrier.h>
 #endif

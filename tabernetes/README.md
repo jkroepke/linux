@@ -43,7 +43,9 @@ Every push of a changed kernel makes a release
 
 With `CONFIG_SMP`, each CPU is an instance of this module and of the CPU
 emulator in a worker of the host, all in one shared memory (`wasm.cpus=` on the
-command line, at most `NR_CPUS`). What is different from other ports:
+command line, at most `NR_CPUS`, which is 8). The kernel image starts behind the
+memory of all of their emulators, 16 MiB each (`WASM_KERNEL_BASE`). What is
+different from other ports:
 
 - **A task that sleeps in the kernel cannot move to another CPU.** Its frames
   are on a stack of the engine, and that belongs to the worker. A task moves
@@ -62,6 +64,13 @@ command line, at most `NR_CPUS`). What is different from other ports:
 - **The per-CPU data and the kernel image are not in data segments**, which
   every instance would write again: tabernetes moves them into a custom section
   that the host writes once.
+- **A CPU that waits for another one sleeps in between** (`smp_cond_load_relaxed()`
+  in `asm/barrier.h`), because the other one may need the core of this one: a
+  CPU here is a thread of a browser on a computer that does more than that. The
+  emulator does the same. With two machines of 4 CPUs on 4 cores, 600 pipelines
+  of a shell took 2.6 s before, and 1.4 s and half of the CPU time since. A
+  test-and-set lock, as other guests of a hypervisor have it, brought nothing
+  more.
 - All calls of devices run in the worker of CPU 0, the others wait for them.
 
 A computer with weak memory ordering (Arm) must have the atomic instructions of
