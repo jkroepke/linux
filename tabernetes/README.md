@@ -12,10 +12,13 @@ of tabernetes, with the CPU, the host side in JavaScript and the tests.
 
 ## Branches and releases
 
-- `tabernetes/<series>-<arch>`, for example `tabernetes/7.4-wasm`: the stable
+- `tabernetes/<series>-<arch>`, for example `tabernetes/7.3-wasm`: the stable
   releases of one series with our commits. `x86` is the i386 kernel that runs
-  in [v86](https://github.com/jkroepke/v86), `wasm` this port.
-- `v<version>-tabernetes-<arch>.<n>`, for example `v7.4.0-tabernetes-wasm.1`:
+  in [v86](https://github.com/jkroepke/v86), `wasm` this port. The series is a
+  [longterm](https://www.kernel.org/category/releases.html) one, 7.3 until
+  October 2028: any other gets fixes for some three months, and then our commits
+  have to move to the next one. The first kernels of `wasm` were 7.4.
+- `v<version>-tabernetes-<arch>.<n>`, for example `v7.3.11-tabernetes-wasm.1`:
   a released kernel. `n` counts the builds with our changes to one stable
   release. tabernetes pins such a release by its checksum.
 

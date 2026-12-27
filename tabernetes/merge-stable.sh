@@ -1,6 +1,6 @@
 #!/bin/sh
-# Merges the newest stable release of the series of this branch (v7.4.3 into
-# tabernetes/7.4-wasm) into HEAD. Does nothing when HEAD has it. A conflict
+# Merges the newest stable release of the series of this branch (v7.3.12 into
+# tabernetes/7.3-wasm) into HEAD. Does nothing when HEAD has it. A conflict
 # fails: resolve it by hand and push the merge.
 #
 # It works in a shallow clone: it only fetches the history between the
