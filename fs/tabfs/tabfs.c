@@ -35,6 +35,9 @@
 #include <linux/wait.h>
 #include <linux/xarray.h>
 #include <linux/stringhash.h>
+#include <linux/hex.h>
+#include <linux/xattr.h>
+#include <linux/capability.h>
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/seq_file.h>
@@ -70,7 +73,7 @@ struct tabfs_ent {
 	__le32 gid;
 	__le32 mtime;
 	__le32 nlink;		/* dir: flags */
-	__le32 a;		/* dir: first child; symlink: target (offset in the strings) */
+	__le32 a;		/* dir: first child; offsets in the strings: symlink: target, file: caps or 0 */
 	__le32 b;		/* dir: number of children; file: offset in the blob, low */
 	__le32 c;		/* file: offset in the blob, high */
 	__le32 size_lo;
@@ -166,6 +169,7 @@ struct tabfs_sb {
 	struct mutex lock;		/* directories get their dentries one at a time */
 	atomic64_t bytes;		/* sum of the sizes of the files */
 	struct xarray links;		/* link id -> inode with several names */
+	struct simple_xattr_cache xattrs;	/* of all inodes */
 };
 
 struct tabfs_inode {
@@ -181,6 +185,7 @@ struct tabfs_inode {
 	bool opaque, implicit;
 	bool stored;		/* the store of the host has pages */
 	bool own_link;
+	struct list_head xattrs;
 	struct inode vfs_inode;
 };
 
@@ -548,6 +553,21 @@ static int tabfs_setattr(const struct mnt_idmap *idmap, struct dentry *dentry, s
 	return 0;
 }
 
+/*
+ * simple_getattr() does not know mounts that map the owners. And a file of
+ * the image has its blocks also when it is not in memory, as du expects it.
+ */
+static int tabfs_getattr(const struct mnt_idmap *idmap, const struct path *path,
+			 struct kstat *stat, u32 request_mask, unsigned int query_flags)
+{
+	struct inode *inode = d_inode(path->dentry);
+	u64 pages = DIV_ROUND_UP_ULL(READ_ONCE(TABFS_I(inode)->backed), PAGE_SIZE);
+
+	generic_fillattr(idmap, request_mask, inode, stat);
+	stat->blocks = max_t(u64, inode->i_mapping->nrpages, pages) << (PAGE_SHIFT - 9);
+	return 0;
+}
+
 static long tabfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 {
 	struct inode *inode = file_inode(file);
@@ -576,26 +596,101 @@ static const struct file_operations tabfs_file_fops = {
 	.fallocate	= tabfs_fallocate,
 };
 
+/* ---- extended attributes ---- */
+
+/*
+ * They live in the memory of the kernel, like those of tmpfs. Of the image
+ * there is only one, the capabilities of a file, which its index has in hex.
+ * A volume that the host keeps has none: they would be gone in the next pod.
+ */
+static int tabfs_xattr_get(const struct xattr_handler *handler, struct dentry *unused,
+			   struct inode *inode, const char *name, void *value, size_t size)
+{
+	struct tabfs_sb *sbi = inode->i_sb->s_fs_info;
+
+	return simple_xattr_get(&sbi->xattrs, &TABFS_I(inode)->xattrs,
+				xattr_full_name(handler, name), value, size);
+}
+
+static int tabfs_set_xattr(struct inode *inode, const char *name, const void *value,
+			   size_t size, int flags)
+{
+	struct tabfs_sb *sbi = inode->i_sb->s_fs_info;
+	struct simple_xattr *old;
+
+	old = simple_xattr_set(&sbi->xattrs, &TABFS_I(inode)->xattrs, name, value, size, flags);
+	if (IS_ERR(old))
+		return PTR_ERR(old);
+	simple_xattr_free_rcu(old);
+	return 0;
+}
+
+static int tabfs_xattr_set(const struct xattr_handler *handler, const struct mnt_idmap *idmap,
+			   struct dentry *unused, struct inode *inode, const char *name,
+			   const void *value, size_t size, int flags)
+{
+	int err = tabfs_set_xattr(inode, xattr_full_name(handler, name), value, size, flags);
+
+	if (!err)
+		inode_set_ctime_current(inode);
+	return err;
+}
+
+static ssize_t tabfs_listxattr(struct dentry *dentry, char *buffer, size_t size)
+{
+	struct inode *inode = d_inode(dentry);
+
+	return simple_xattr_list(inode, &TABFS_I(inode)->xattrs, buffer, size);
+}
+
+static int tabfs_image_caps(struct inode *inode, const char *hex)
+{
+	u8 caps[XATTR_CAPS_SZ];
+	size_t len = strlen(hex) / 2;
+
+	/* what cannot be capabilities is left out */
+	if (len > sizeof(caps) || hex2bin(caps, hex, len))
+		return 0;
+	return tabfs_set_xattr(inode, XATTR_NAME_CAPS, caps, len, 0);
+}
+
+#define TABFS_XATTR(space, start)					\
+static const struct xattr_handler tabfs_##space##_xattrs = {		\
+	.prefix	= start,						\
+	.get	= tabfs_xattr_get,					\
+	.set	= tabfs_xattr_set,					\
+}
+TABFS_XATTR(security, XATTR_SECURITY_PREFIX);
+TABFS_XATTR(trusted, XATTR_TRUSTED_PREFIX);
+TABFS_XATTR(user, XATTR_USER_PREFIX);
+
+static const struct xattr_handler * const tabfs_xattrs[] = {
+	&tabfs_security_xattrs, &tabfs_trusted_xattrs, &tabfs_user_xattrs, NULL
+};
+
 static const struct inode_operations tabfs_file_iops = {
 	.setattr	= tabfs_setattr,
-	.getattr	= simple_getattr,
+	.getattr	= tabfs_getattr,
+	.listxattr	= tabfs_listxattr,
 };
 
 static const struct inode_operations tabfs_special_iops = {
 	.setattr	= tabfs_setattr,
-	.getattr	= simple_getattr,
+	.getattr	= tabfs_getattr,
+	.listxattr	= tabfs_listxattr,
 };
 
 static const struct inode_operations tabfs_symlink_iops = {
 	.get_link	= simple_get_link,
 	.setattr	= tabfs_setattr,
-	.getattr	= simple_getattr,
+	.getattr	= tabfs_getattr,
+	.listxattr	= tabfs_listxattr,
 };
 
 /* ---- inodes ---- */
 
-static struct inode *tabfs_new_inode(struct super_block *sb, const struct inode *dir,
-				     umode_t mode, dev_t dev)
+static struct inode *tabfs_new_inode(const struct mnt_idmap *idmap, struct super_block *sb,
+				     const struct inode *dir, umode_t mode, dev_t dev)
 {
 	struct inode *inode = new_inode(sb);
 
@@ -604,7 +699,7 @@ static struct inode *tabfs_new_inode(struct super_block *sb, const struct inode 
 	inode->i_ino = atomic_inc_return(&tabfs_next_ino);
 	/* writeback only knows inodes that are hashed */
 	insert_inode_hash(inode);
-	inode_init_owner(&nop_mnt_idmap, inode, dir, mode);
+	inode_init_owner(idmap, inode, dir, mode);
 	inode->i_mapping->a_ops = &tabfs_aops;
 	mapping_set_gfp_mask(inode->i_mapping, GFP_HIGHUSER);
 	simple_inode_init_ts(inode);
@@ -680,7 +775,7 @@ static struct inode *tabfs_iget(struct super_block *sb, u32 layer, u32 idx)
 		if (inode && igrab(inode))
 			return inode;
 	}
-	inode = tabfs_new_inode(sb, NULL, mode, 0);
+	inode = tabfs_new_inode(&nop_mnt_idmap, sb, NULL, mode, 0);
 	if (!inode)
 		return NULL;
 	ti = TABFS_I(inode);
@@ -692,6 +787,10 @@ static struct inode *tabfs_iget(struct super_block *sb, u32 layer, u32 idx)
 		ti->blob_off = le32_to_cpu(e->b) | (u64)le32_to_cpu(e->c) << 32;
 		ti->backed = le32_to_cpu(e->size_lo) | (u64)le32_to_cpu(e->size_hi) << 32;
 		inode->i_size = ti->backed;
+		if (e->a && tabfs_image_caps(inode, l->names + le32_to_cpu(e->a))) {
+			iput(inode);
+			return NULL;
+		}
 		break;
 	case S_IFDIR:
 		/* the links of a directory are known when it has its dentries: 1 as long as they are not */
@@ -863,7 +962,7 @@ static int tabfs_readdir(struct file *file, struct dir_context *ctx)
 static int tabfs_mknod(const struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
 		       umode_t mode, dev_t dev)
 {
-	struct inode *inode = tabfs_new_inode(dir->i_sb, dir, mode, dev);
+	struct inode *inode = tabfs_new_inode(idmap, dir->i_sb, dir, mode, dev);
 
 	if (!inode)
 		return -ENOSPC;
@@ -896,7 +995,7 @@ static int tabfs_symlink(const struct mnt_idmap *idmap, struct inode *dir, struc
 
 	if (!link)
 		return -ENOMEM;
-	inode = tabfs_new_inode(dir->i_sb, dir, S_IFLNK | 0777, 0);
+	inode = tabfs_new_inode(idmap, dir->i_sb, dir, S_IFLNK | 0777, 0);
 	if (!inode) {
 		kfree(link);
 		return -ENOSPC;
@@ -912,7 +1011,7 @@ static int tabfs_symlink(const struct mnt_idmap *idmap, struct inode *dir, struc
 static int tabfs_tmpfile(const struct mnt_idmap *idmap, struct inode *dir, struct file *file,
 			 umode_t mode)
 {
-	struct inode *inode = tabfs_new_inode(dir->i_sb, dir, mode, 0);
+	struct inode *inode = tabfs_new_inode(idmap, dir->i_sb, dir, mode, 0);
 
 	if (!inode)
 		return -ENOSPC;
@@ -976,7 +1075,8 @@ static const struct inode_operations tabfs_dir_iops = {
 	.rename		= tabfs_rename,
 	.tmpfile	= tabfs_tmpfile,
 	.setattr	= tabfs_setattr,
-	.getattr	= simple_getattr,
+	.getattr	= tabfs_getattr,
+	.listxattr	= tabfs_listxattr,
 };
 
 static const struct file_operations tabfs_dir_fops = {
@@ -1003,6 +1103,7 @@ static struct inode *tabfs_alloc_inode(struct super_block *sb)
 	ti->nranges = ti->link = 0;
 	ti->populated = ti->stored = ti->own_link = false;
 	ti->opaque = ti->implicit = false;
+	INIT_LIST_HEAD_RCU(&ti->xattrs);
 	return &ti->vfs_inode;
 }
 
@@ -1020,6 +1121,7 @@ static void tabfs_evict_inode(struct inode *inode)
 	struct tabfs_inode *ti = TABFS_I(inode);
 
 	truncate_inode_pages_final(&inode->i_data);
+	simple_xattrs_free(&sbi->xattrs, &ti->xattrs, NULL);
 	clear_inode(inode);
 	/*
 	 * Also for a file of a volume that was never written: the host keeps
@@ -1316,6 +1418,9 @@ static int tabfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_blocksize_bits = PAGE_SHIFT;
 	sb->s_magic = TABFS_MAGIC;
 	sb->s_op = &tabfs_sops;
+	sb->s_xattr = sbi->export ? NULL : tabfs_xattrs;
+	/* a write asks only once whether the file has set-ID bits or capabilities */
+	sb->s_flags |= SB_NOSEC;
 	sb->s_d_flags = DCACHE_DONTCACHE;
 	sb->s_time_gran = 1;
 	err = super_setup_bdi(sb);
@@ -1383,6 +1488,7 @@ static void tabfs_kill_sb(struct super_block *sb)
 		for (n = 0; sbi->layers && n < sbi->nlayers; n++)
 			if (sbi->layers[n].data)
 				free_pages_exact(sbi->layers[n].data, sbi->layers[n].size);
+		simple_xattr_cache_cleanup(&sbi->xattrs);
 		kfree(sbi->layers);
 		kfree(sbi);
 	}
@@ -1393,6 +1499,7 @@ static struct file_system_type tabfs_fs_type = {
 	.init_fs_context = tabfs_init_fs_context,
 	.parameters	= tabfs_parameters,
 	.kill_sb	= tabfs_kill_sb,
+	.fs_flags	= FS_ALLOW_IDMAP,
 };
 
 static void tabfs_init_once(void *p)
