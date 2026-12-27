@@ -536,7 +536,7 @@ static void tabfs_set_size(struct inode *inode, loff_t size)
 	atomic64_add(size - old, &sbi->bytes);
 }
 
-static int tabfs_setattr(const struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *iattr)
+static int tabfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *iattr)
 {
 	struct inode *inode = d_inode(dentry);
 	int err;
@@ -557,7 +557,7 @@ static int tabfs_setattr(const struct mnt_idmap *idmap, struct dentry *dentry, s
  * simple_getattr() does not know mounts that map the owners. And a file of
  * the image has its blocks also when it is not in memory, as du expects it.
  */
-static int tabfs_getattr(const struct mnt_idmap *idmap, const struct path *path,
+static int tabfs_getattr(struct mnt_idmap *idmap, const struct path *path,
 			 struct kstat *stat, u32 request_mask, unsigned int query_flags)
 {
 	struct inode *inode = d_inode(path->dentry);
@@ -625,7 +625,7 @@ static int tabfs_set_xattr(struct inode *inode, const char *name, const void *va
 	return 0;
 }
 
-static int tabfs_xattr_set(const struct xattr_handler *handler, const struct mnt_idmap *idmap,
+static int tabfs_xattr_set(const struct xattr_handler *handler, struct mnt_idmap *idmap,
 			   struct dentry *unused, struct inode *inode, const char *name,
 			   const void *value, size_t size, int flags)
 {
@@ -689,7 +689,7 @@ static const struct inode_operations tabfs_symlink_iops = {
 
 /* ---- inodes ---- */
 
-static struct inode *tabfs_new_inode(const struct mnt_idmap *idmap, struct super_block *sb,
+static struct inode *tabfs_new_inode(struct mnt_idmap *idmap, struct super_block *sb,
 				     const struct inode *dir, umode_t mode, dev_t dev)
 {
 	struct inode *inode = new_inode(sb);
@@ -959,7 +959,7 @@ static int tabfs_readdir(struct file *file, struct dir_context *ctx)
 	return err ? err : dcache_readdir(file, ctx);
 }
 
-static int tabfs_mknod(const struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
+static int tabfs_mknod(struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
 		       umode_t mode, dev_t dev)
 {
 	struct inode *inode = tabfs_new_inode(idmap, dir->i_sb, dir, mode, dev);
@@ -971,7 +971,7 @@ static int tabfs_mknod(const struct mnt_idmap *idmap, struct inode *dir, struct 
 	return 0;
 }
 
-static struct dentry *tabfs_mkdir(const struct mnt_idmap *idmap, struct inode *dir,
+static struct dentry *tabfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 				  struct dentry *dentry, umode_t mode)
 {
 	int err = tabfs_mknod(idmap, dir, dentry, mode | S_IFDIR, 0);
@@ -981,13 +981,13 @@ static struct dentry *tabfs_mkdir(const struct mnt_idmap *idmap, struct inode *d
 	return ERR_PTR(err);
 }
 
-static int tabfs_create(const struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
+static int tabfs_create(struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
 			umode_t mode)
 {
 	return tabfs_mknod(idmap, dir, dentry, mode | S_IFREG, 0);
 }
 
-static int tabfs_symlink(const struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
+static int tabfs_symlink(struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
 			 const char *symname)
 {
 	struct inode *inode;
@@ -1008,7 +1008,7 @@ static int tabfs_symlink(const struct mnt_idmap *idmap, struct inode *dir, struc
 	return 0;
 }
 
-static int tabfs_tmpfile(const struct mnt_idmap *idmap, struct inode *dir, struct file *file,
+static int tabfs_tmpfile(struct mnt_idmap *idmap, struct inode *dir, struct file *file,
 			 umode_t mode)
 {
 	struct inode *inode = tabfs_new_inode(idmap, dir->i_sb, dir, mode, 0);
@@ -1039,7 +1039,7 @@ static int tabfs_unlink(struct inode *dir, struct dentry *dentry)
 	return err;
 }
 
-static int tabfs_rename(const struct mnt_idmap *idmap, struct inode *old_dir,
+static int tabfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 			struct dentry *old_dentry, struct inode *new_dir,
 			struct dentry *new_dentry, unsigned int flags)
 {
