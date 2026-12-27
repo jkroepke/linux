@@ -80,8 +80,13 @@ retry:
 
 	fault = handle_mm_fault(vma, address, flags, regs);
 
-	if (fault_signal_pending(fault, regs)) {
-		/* a signal is pending; a kernel access fails */
+	/*
+	 * Any signal ends an access of user code, which starts again, but only a
+	 * fatal one an access of the kernel: that fails, and with it execve() or
+	 * another system call. The kernel has no registers, which user_mode()
+	 * would take for those of user code.
+	 */
+	if (fault_signal_pending(fault, regs ?: &wasm_kernel_regs)) {
 		*si_code = 0;
 		return regs ? 0 : SIGKILL;
 	}
