@@ -36,7 +36,8 @@ Every push of a changed kernel makes a release
 | `arch/wasm` | the port: tasks on stacks of the engine, page tables in our own format, the user ABI of arm64 with its vDSO |
 | `arch/wasm/kernel/setup.c` | the start, and `/proc/cpuinfo` with names for `lscpu`. Its "Model" is the release of tabernetes, which the host gives as `wasm.release=` on the command line |
 | `arch/wasm/configs/pod.config` | the options on top of `allnoconfig` |
-| `arch/wasm/configs/node.config` | more of them, for a kernel that runs a kubelet with containerd (`join --here` of tabernetes): cgroups, overlayfs, bridge, VXLAN, netfilter |
+| `arch/wasm/configs/node.config` | more of them, for a kernel that runs a kubelet with containerd (`join --here` of tabernetes): cgroups, overlayfs, bridge, VXLAN, netfilter with the queue that kube-network-policies needs |
+| `kernel/configs.c` | `/proc/config.gz` without `.incbin`, which the assembler of LLVM has not for wasm |
 | `arch/wasm/configs/smp.config` | several CPUs, for the kernel of a node: see "Several CPUs" |
 | `arch/wasm/include/asm/a64_cpu.h` | the contract with the CPU emulator, the same file as in tabernetes |
 | `fs/tabfs` | the file systems of a pod: images and volumes |
