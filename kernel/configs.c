@@ -20,6 +20,16 @@
  * "IKCFG_ST" and "IKCFG_ED" are used to extract the config data from
  * a binary kernel image or a module. See scripts/extract-ikconfig.
  */
+#ifdef CONFIG_WASM
+/* the assembler of LLVM has no .incbin for wasm, and no data outside of a section of its own */
+static const char ikconfig[] = {
+	'I', 'K', 'C', 'F', 'G', '_', 'S', 'T',
+#embed "kernel/config_data.gz"
+	, 'I', 'K', 'C', 'F', 'G', '_', 'E', 'D'
+};
+#define kernel_config_data	ikconfig[8]
+#define kernel_config_data_end	ikconfig[sizeof(ikconfig) - 8]
+#else
 asm (
 "	.pushsection .rodata, \"a\"		\n"
 "	.ascii \"IKCFG_ST\"			\n"
@@ -31,11 +41,14 @@ asm (
 "	.ascii \"IKCFG_ED\"			\n"
 "	.popsection				\n"
 );
+#endif
 
 #ifdef CONFIG_IKCONFIG_PROC
 
+#ifndef CONFIG_WASM
 extern char kernel_config_data;
 extern char kernel_config_data_end;
+#endif
 
 static ssize_t
 ikconfig_read_current(struct file *file, char __user *buf,
