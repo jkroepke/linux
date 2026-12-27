@@ -43,7 +43,9 @@ Every push of a changed kernel makes a release
 
 With `CONFIG_SMP`, each CPU is an instance of this module and of the CPU
 emulator in a worker of the host, all in one shared memory (`wasm.cpus=` on the
-command line, at most `NR_CPUS`). What is different from other ports:
+command line, at most `NR_CPUS`, which is 8). The kernel image starts behind the
+memory of all of their emulators, 16 MiB each (`WASM_KERNEL_BASE`). What is
+different from other ports:
 
 - **A task that sleeps in the kernel cannot move to another CPU.** Its frames
   are on a stack of the engine, and that belongs to the worker. A task moves

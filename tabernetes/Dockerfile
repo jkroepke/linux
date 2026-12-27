@@ -5,7 +5,7 @@
 #
 # writes to out/kernel what a pod needs (vmlinux.wasm and the licenses), the
 # larger kernel of a Kubernetes node in the browser (node/vmlinux.wasm), which
-# runs on up to four CPUs, and to out/debug the configurations.
+# runs on up to eight CPUs, and to out/debug the configurations.
 ARG KERNEL_IMAGE=mirror.gcr.io/library/ubuntu:26.04
 
 FROM --platform=$BUILDPLATFORM ${KERNEL_IMAGE} AS build
