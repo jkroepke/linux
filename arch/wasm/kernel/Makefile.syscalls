@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0
+
+# The system calls of arm64: scripts/syscall.tbl with its ABIs
+syscall_abis_64 += renameat rlimit memfd_secret

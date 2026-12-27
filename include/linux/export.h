@@ -51,6 +51,18 @@
 
 #define __EXPORT_SYMBOL(sym, license, ns)	__GENKSYMS_EXPORT_SYMBOL(sym)
 
+#elif defined(CONFIG_WASM)
+
+/*
+ * No modules, and the assembler of clang for wasm has no .section with
+ * flags and no .previous.
+ */
+#ifdef __ASSEMBLY__
+#define __EXPORT_SYMBOL(sym, license, ns)
+#else
+#define __EXPORT_SYMBOL(sym, license, ns)	extern typeof(sym) sym;
+#endif
+
 #elif defined(__ASSEMBLY__)
 
 #define __EXPORT_SYMBOL(sym, license, ns) \

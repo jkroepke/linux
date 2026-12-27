@@ -37,6 +37,7 @@
 #include <linux/sched/loadavg.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/nohz.h>
+#include <linux/resume_user_mode.h>
 #include <linux/sched/rseq_api.h>
 #include <linux/sched/rt.h>
 
@@ -2604,6 +2605,71 @@ static struct rq *move_queued_task(struct rq *rq, struct rq_flags *rf,
 	return rq;
 }
 
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+/*
+ * Gives tasks that wait for this CPU to CPUs that have nothing to do.
+ *
+ * It takes the host some 25 us to wake a CPU, more than ten times a switch
+ * between two tasks, and most tasks that wait do so only until the one that
+ * woke or made them sleeps. So a new task starts on the CPU of its parent,
+ * and a CPU looks at what waits here only between two slices of user code.
+ *
+ * A task that waits within a system call cannot leave, its stack is here. If
+ * there was always one for WASM_CROWDED, the current task goes instead:
+ * returns the CPU, or -1. Not sooner: the code of a program is new to the
+ * emulator of the other CPU, which costs more than most tasks wait.
+ */
+#define WASM_CROWDED	(100 * NSEC_PER_MSEC)
+
+int wasm_spread(void)
+{
+	static DEFINE_PER_CPU(u64, crowded);
+	int cpu, this_cpu = smp_processor_id();
+	struct rq *rq = cpu_rq(this_cpu);
+
+	if (READ_ONCE(rq->cfs.h_nr_runnable) < 2) {
+		__this_cpu_write(crowded, 0);
+		return -1;
+	}
+	for_each_cpu(cpu, cpu_active_mask) {
+		struct task_struct *p;
+		struct rq_flags rf;
+		bool found = false, waits = false;
+
+		if (cpu == this_cpu || !idle_cpu(cpu))
+			continue;
+		rq_lock_irqsave(rq, &rf);
+		update_rq_clock(rq);
+		if (!__this_cpu_read(crowded))
+			__this_cpu_write(crowded, rq_clock(rq));
+		list_for_each_entry_reverse(p, &rq->cfs_tasks, se.group_node) {
+			if (task_on_cpu(rq, p) || p->se.sched_delayed ||
+			    rq_clock_task(rq) - p->se.exec_start < sysctl_sched_migration_cost)
+				continue;
+			waits = true;
+			if (!wasm_task_movable(p) || !cpumask_test_cpu(cpu, p->cpus_ptr) ||
+			    is_migration_disabled(p))
+				continue;
+			found = true;
+			break;
+		}
+		if (!found) {
+			waits &= rq_clock(rq) - __this_cpu_read(crowded) >= WASM_CROWDED &&
+				 cpumask_test_cpu(cpu, current->cpus_ptr);
+			rq_unlock_irqrestore(rq, &rf);
+			if (!waits)
+				return -1;
+			__this_cpu_write(crowded, 0);
+			return cpu;
+		}
+		rq = move_queued_task(rq, &rf, p, cpu);
+		rq_unlock_irqrestore(rq, &rf);
+		rq = cpu_rq(this_cpu);
+	}
+	return -1;
+}
+#endif
+
 struct migration_arg {
 	struct task_struct		*task;
 	int				dest_cpu;
@@ -3012,6 +3078,9 @@ static int affine_move_task(struct rq *rq, struct task_struct *p, struct rq_flag
 	 * current or previous affinity mask)
 	 */
 	if (cpumask_test_cpu(task_cpu(p), &p->cpus_mask) ||
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+	    !wasm_task_movable(p) ||
+#endif
 	    (task_current_donor(rq, p) && !task_current(rq, p))) {
 		struct task_struct *push_task = NULL;
 
@@ -3031,6 +3100,12 @@ static int affine_move_task(struct rq *rq, struct task_struct *p, struct rq_flag
 			complete = true;
 		}
 
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+		/* it leaves before it returns to user code: wasm_leave_cpu() */
+		if (!cpumask_test_cpu(task_cpu(p), &p->cpus_mask) &&
+		    !wasm_task_movable(p) && !(p->flags & PF_KTHREAD))
+			set_notify_resume(p);
+#endif
 		preempt_disable();
 		task_rq_unlock(rq, p, rf);
 		if (push_task) {
@@ -3663,6 +3738,14 @@ int select_task_rq(struct task_struct *p, int cpu, int *wake_flags)
 {
 	lockdep_assert_held(&p->pi_lock);
 
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+	/* its stack belongs to the CPU */
+	if (!wasm_task_movable(p))
+		return task_cpu(p);
+	/* the parent may wait for it now: wasm_spread() */
+	if ((*wake_flags & WF_FORK) && is_cpu_allowed(p, cpu))
+		return cpu;
+#endif
 	if (p->nr_cpus_allowed > 1 && !is_migration_disabled(p)) {
 		cpu = p->sched_class->select_task_rq(p, cpu, *wake_flags);
 		*wake_flags |= WF_RQ_SELECTED;
@@ -5685,6 +5768,8 @@ void sched_exec(void)
 	struct migration_arg arg;
 	int dest_cpu;
 
+	if (IS_ENABLED(CONFIG_WASM))
+		return;
 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
 		dest_cpu = p->sched_class->select_task_rq(p, task_cpu(p), WF_EXEC);
 		if (dest_cpu == smp_processor_id())

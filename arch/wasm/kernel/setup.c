@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <linux/init.h>
+#include <linux/kobject.h>
+#include <linux/kernel.h>
+#include <linux/console.h>
+#include <linux/memblock.h>
+#include <linux/proc_fs.h>
+#include <linux/initrd.h>
+#include <linux/seq_file.h>
+#include <linux/screen_info.h>
+#include <linux/cpu.h>
+#include <linux/mm.h>
+#include <linux/of_fdt.h>
+#include <linux/random.h>
+#include <linux/panic_notifier.h>
+#include <asm/host.h>
+#include <asm/setup.h>
+#include <asm/sections.h>
+#include <asm/pgtable.h>
+#include <asm/traps.h>
+#include <asm/elf.h>
+#include <asm/cpu.h>
+#include <asm/hwcap.h>
+
+void wasm_smp_init(void);
+
+/* set by wasm-ld: the end of the image with its bss and its first stack */
+extern char __heap_base[];
+
+static unsigned long boot_ram_size;
+static unsigned long boot_initrd_start, boot_initrd_size;
+
+#ifdef CONFIG_SMP
+unsigned int wasm_weak_order __ro_after_init = 1;
+
+/* 0 / 0 is a NaN with the sign on x86, which keeps loads and stores in order */
+static void __init find_memory_order(void)
+{
+	volatile double zero = 0;
+	union { double d; u64 bits; } nan = { .d = zero / zero };
+
+	wasm_weak_order = !(nan.bits >> 63);
+}
+#else
+static void find_memory_order(void) { }
+#endif
+
+/*
+ * The host calls this export before wasm_boot(). @ram is the size of the
+ * linear memory that the kernel may use (from address 0; what is below the
+ * kernel image belongs to the CPU emulator). The command line and the
+ * initramfs are in that memory. The arguments are i64 in wasm: the host
+ * passes BigInts.
+ */
+__visible void wasm_boot_params(unsigned long ram, const char *cmdline,
+				unsigned long initrd, unsigned long initrd_size)
+{
+	boot_ram_size = ram & PAGE_MASK;
+	boot_initrd_start = initrd;
+	boot_initrd_size = initrd_size;
+	strscpy(boot_command_line, cmdline, COMMAND_LINE_SIZE);
+}
+
+static void wasm_early_write(struct console *con, const char *s, unsigned int n)
+{
+	wasm_host_write(1, WASM_PTR(s), n);
+}
+
+static struct console wasm_early_console = {
+	.name	= "earlywasm",
+	.write	= wasm_early_write,
+	.flags	= CON_PRINTBUFFER | CON_BOOT,
+	.index	= -1,
+};
+
+/* The host ends the machine; a panic would spin forever */
+static int wasm_panic(struct notifier_block *nb, unsigned long action, void *data)
+{
+	wasm_host_exit(3);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block wasm_panic_block = {
+	.notifier_call = wasm_panic,
+	.priority = INT_MIN,
+};
+
+void __init setup_arch(char **cmdline_p)
+{
+	unsigned long image_end = PAGE_ALIGN((unsigned long)__heap_base);
+	u8 seed[32];
+
+	find_memory_order();
+	register_console(&wasm_early_console);
+	atomic_notifier_chain_register(&panic_notifier_list, &wasm_panic_block);
+	*cmdline_p = boot_command_line;
+	parse_early_param();
+
+	setup_initial_init_mm(_stext, _etext, _edata, (void *)image_end);
+
+	/* from below: the host backs a page of the RAM once it is written */
+	memblock_set_bottom_up(true);
+	memblock_add(0, boot_ram_size);
+	memblock_reserve(0, image_end);
+#ifdef CONFIG_BLK_DEV_INITRD
+	if (boot_initrd_size) {
+		initrd_start = boot_initrd_start;
+		initrd_end = boot_initrd_start + boot_initrd_size;
+		memblock_reserve(boot_initrd_start & PAGE_MASK,
+				 PAGE_ALIGN(initrd_end) - (boot_initrd_start & PAGE_MASK));
+	}
+#endif
+
+	min_low_pfn = 0;
+	max_low_pfn = max_pfn = boot_ram_size >> PAGE_SHIFT;
+	paging_init();
+	wasm_cpu_init();
+#ifdef CONFIG_SMP
+	wasm_smp_init();
+#endif
+
+	/*
+	 * Else the first getrandom() collects timer jitter: one bit per
+	 * tick, 2.6 s.
+	 */
+	wasm_host_random(WASM_PTR(seed), sizeof(seed));
+	add_bootloader_randomness(seed, sizeof(seed));
+	memzero_explicit(seed, sizeof(seed));
+}
+
+/* the names of the bits of AT_HWCAP and AT_HWCAP2, as arch/arm64 has them */
+static const char *const hwcap_str[64] = {
+	"fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32",
+	"atomics", "fphp", "asimdhp", "cpuid", "asimdrdm", "jscvt", "fcma",
+	"lrcpc", "dcpop", "sha3", "sm3", "sm4", "asimddp", "sha512", "sve",
+	"asimdfhm", "dit", "uscat", "ilrcpc", "flagm", "ssbs", "sb", "paca",
+	"pacg",
+};
+
+static const char *const hwcap2_str[64] = {
+	"dcpodp", "sve2", "sveaes", "svepmull", "svebitperm", "svesha3",
+	"svesm4", "flagm2", "frint", "svei8mm", "svef32mm", "svef64mm",
+	"svebf16", "i8mm", "bf16", "dgh", "rng", "bti", "mte", "ecv", "afp",
+	"rpres",
+};
+
+/* like arm64, which programs parse (the features, the implementer) */
+static int show_cpuinfo(struct seq_file *m, void *v)
+{
+	int i;
+
+	seq_printf(m, "processor\t: %ld\n", (long)v - 1);
+	seq_puts(m, "BogoMIPS\t: 2000.00\n");
+	seq_puts(m, "Features\t:");
+	for (i = 0; i < 64; i++)
+		if ((wasm_elf_hwcap >> i & 1) && hwcap_str[i])
+			seq_printf(m, " %s", hwcap_str[i]);
+	for (i = 0; i < 64; i++)
+		if ((wasm_elf_hwcap2 >> i & 1) && hwcap2_str[i])
+			seq_printf(m, " %s", hwcap2_str[i]);
+	seq_puts(m, "\n");
+	/* no implementer of Arm: an emulator in WebAssembly */
+	seq_puts(m, "CPU implementer\t: 0x00\n");
+	seq_puts(m, "CPU architecture: 8\n");
+	seq_puts(m, "CPU variant\t: 0x0\n");
+	seq_puts(m, "CPU part\t: 0x000\n");
+	seq_puts(m, "CPU revision\t: 0\n\n");
+	return 0;
+}
+
+static void *c_start(struct seq_file *m, loff_t *pos)
+{
+	return *pos < num_online_cpus() ? (void *)(unsigned long)(*pos + 1) : NULL;
+}
+
+static void *c_next(struct seq_file *m, void *v, loff_t *pos)
+{
+	++*pos;
+	return c_start(m, pos);
+}
+
+static void c_stop(struct seq_file *m, void *v)
+{
+}
+
+const struct seq_operations cpuinfo_op = {
+	.start	= c_start,
+	.next	= c_next,
+	.stop	= c_stop,
+	.show	= show_cpuinfo,
+};
+
+/*
+ * Without the block layer there is no /sys/block and no /proc/diskstats, but
+ * programs that list the disks (mongod, cockroach) expect them. A pod has none,
+ * but cockroach panics if diskstats is empty: show a loop device without a file.
+ */
+static int show_heading(struct seq_file *m, void *v)
+{
+	seq_puts(m, m->private);
+	return 0;
+}
+
+static int __init wasm_no_disks_init(void)
+{
+	proc_create_single_data("diskstats", 0444, NULL, show_heading,
+				"   7       0 loop0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+	proc_create_single_data("partitions", 0444, NULL, show_heading,
+				"major minor  #blocks  name\n\n");
+	proc_create_single_data("swaps", 0444, NULL, show_heading,
+				"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+	return kobject_create_and_add("block", NULL) ? 0 : -ENOMEM;
+}
+fs_initcall(wasm_no_disks_init);

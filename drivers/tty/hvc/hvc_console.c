@@ -165,7 +165,8 @@ static void hvc_console_print(struct console *co, const char *b,
 
 	while (count > 0 || i > 0) {
 		if (count > 0 && i < sizeof(c)) {
-			if (b[n] == '\n' && !donecr) {
+			/* the host of arch/wasm keeps a log of lines, it is no terminal */
+			if (b[n] == '\n' && !donecr && !IS_ENABLED(CONFIG_WASM)) {
 				c[i++] = '\r';
 				donecr = 1;
 			} else {

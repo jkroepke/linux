@@ -60,6 +60,8 @@ struct worker {
 
 	/* used only by rescuers to point to the target workqueue */
 	struct workqueue_struct	*rescue_wq;	/* I: the workqueue to rescue */
+	/* and to the pwq that it is about to serve (wasm with several CPUs) */
+	struct pool_workqueue	*rescue_pwq;
 };
 
 /**

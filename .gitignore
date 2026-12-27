@@ -193,3 +193,6 @@ sphinx_*/
 
 # bc language scripts (not LLVM bitcode)
 !kernel/time/timeconst.bc
+vmlinux.wasm
+vmlinux.wasm.map
+vmlinux.wasm64

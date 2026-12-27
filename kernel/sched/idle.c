@@ -294,6 +294,13 @@ static void do_idle(void)
 	nohz_run_idle_balance(cpu);
 
 	/*
+	 * Tiny RCU marks its softirq as pending in a context switch
+	 * without waking ksoftirqd. Run it before the CPU sleeps.
+	 */
+	if (IS_ENABLED(CONFIG_TINY_RCU) && local_softirq_pending())
+		do_softirq();
+
+	/*
 	 * If the arch has a polling bit, we maintain an invariant:
 	 *
 	 * Our polling bit is clear if we're not scheduled (i.e. if rq->curr !=
