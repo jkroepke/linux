@@ -188,6 +188,15 @@ void wasm_cpu_relax(void)
 	}
 }
 
+#ifdef CONFIG_SMP
+void wasm_spin_nap(void)
+{
+	static int nobody;	/* wakes it: a wait for a time */
+
+	__builtin_wasm_memory_atomic_wait32(&nobody, 0, 50 * NSEC_PER_USEC);
+}
+#endif
+
 unsigned long __get_wchan(struct task_struct *p)
 {
 	return 0;
