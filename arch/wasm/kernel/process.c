@@ -150,10 +150,13 @@ void flush_thread(void)
 
 void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
 {
+	/* a tracer still asks for the number at the exit of execve() */
+	s32 nr = regs->syscallno;
+
 	memset(regs, 0, sizeof(*regs));
 	regs->pc = pc;
 	regs->sp = sp;
-	regs->syscallno = NO_SYSCALL;
+	regs->syscallno = nr;
 }
 
 void arch_cpu_idle(void)
