@@ -182,6 +182,7 @@ struct tabfs_inode {
 	u32 nranges;
 	u32 link;
 	bool populated;
+	bool partial;		/* some of its dentries: there was no memory for the rest */
 	bool opaque, implicit;
 	bool stored;		/* the store of the host has pages */
 	bool own_link;
@@ -742,12 +743,16 @@ static void tabfs_add_range(struct tabfs_inode *ti, u32 layer, const struct tabf
 {
 	u32 flags = le32_to_cpu(e->nlink);
 
-	if (ti->opaque || !ti->ranges)
+	if (!ti->ranges)
 		return;
+	/* also of an opaque one: only what is in it is hidden */
 	if (ti->implicit && !(flags & TABFS_IMPLICIT)) {
 		tabfs_attrs(&ti->vfs_inode, e);
 		ti->implicit = false;
 	}
+	/* the last: after an error, tabfs_populate() comes here again with the same layers */
+	if (ti->opaque || (ti->nranges && ti->ranges[ti->nranges - 1].layer >= layer))
+		return;
 	if (le32_to_cpu(e->b)) {
 		ti->ranges[ti->nranges].layer = layer;
 		ti->ranges[ti->nranges].first = le32_to_cpu(e->a);
@@ -756,6 +761,13 @@ static void tabfs_add_range(struct tabfs_inode *ti, u32 layer, const struct tabf
 	}
 	if (flags & TABFS_OPAQUE)
 		ti->opaque = true;
+}
+
+/* a layer deleted the directory, or has something else there: the ones below do not count */
+static void tabfs_end_ranges(struct tabfs_inode *ti)
+{
+	ti->opaque = true;
+	ti->implicit = false;
 }
 
 /* the inode of an entry of the index of a layer */
@@ -851,14 +863,15 @@ struct tabfs_wh {
 /*
  * The children of a directory become dentries: what its layers have, the
  * upper before the lower. A name that an upper layer has or deleted hides
- * the ones below; a directory in several layers gets the ranges of all.
+ * the ones below; a directory in several layers gets the ranges of all, down
+ * to a layer that deleted it.
  */
 static int tabfs_populate(struct inode *dir, struct dentry *parent)
 {
 	struct tabfs_sb *sbi = dir->i_sb->s_fs_info;
 	struct tabfs_inode *ti = TABFS_I(dir);
 	struct tabfs_wh *wh = NULL;
-	u32 r, i, nwh = 0, cap = 0, subdirs = 0;
+	u32 r, i, nwh = 0, cap = 0;
 	int err = 0;
 
 	/* with the dentries that another CPU made */
@@ -876,7 +889,7 @@ static int tabfs_populate(struct inode *dir, struct dentry *parent)
 			struct inode *inode;
 			u32 w;
 
-			if (r) {
+			if (r || ti->partial) {
 				for (w = 0; w < nwh; w++)
 					if (wh[w].range < r && wh[w].len == q.len && !memcmp(wh[w].name, q.name, q.len))
 						break;
@@ -887,6 +900,8 @@ static int tabfs_populate(struct inode *dir, struct dentry *parent)
 				if (dentry) {
 					if (d_is_dir(dentry) && S_ISDIR(mode))
 						tabfs_add_range(TABFS_I(d_inode(dentry)), ti->ranges[r].layer, e);
+					else if (d_is_dir(dentry))
+						tabfs_end_ranges(TABFS_I(d_inode(dentry)));
 					dput(dentry);
 					continue;
 				}
@@ -921,11 +936,14 @@ static int tabfs_populate(struct inode *dir, struct dentry *parent)
 			d_make_persistent(dentry, inode);
 			dput(dentry);
 			if (S_ISDIR(mode))
-				subdirs++;
+				inc_nlink(dir);
 		}
 	}
-	if (!err && !ti->populated) {
-		set_nlink(dir, 2 + subdirs);
+	if (err) {
+		ti->partial = true;
+	} else if (!ti->populated) {
+		/* the one of "." */
+		inc_nlink(dir);
 		ti->nranges = 0;
 		smp_store_release(&ti->populated, true);
 	}
@@ -1101,7 +1119,7 @@ static struct inode *tabfs_alloc_inode(struct super_block *sb)
 	ti->backed = 0;
 	ti->ranges = NULL;
 	ti->nranges = ti->link = 0;
-	ti->populated = ti->stored = ti->own_link = false;
+	ti->populated = ti->partial = ti->stored = ti->own_link = false;
 	ti->opaque = ti->implicit = false;
 	INIT_LIST_HEAD_RCU(&ti->xattrs);
 	return &ti->vfs_inode;
