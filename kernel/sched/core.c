@@ -2768,6 +2768,17 @@ static int migration_cpu_stop(void *data)
 				goto out;
 		}
 
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+		/*
+		 * It ran since affine_move_task() looked and is in the middle of
+		 * a system call: its stack is here, so it leaves by itself.
+		 */
+		if (!wasm_task_movable(p)) {
+			if (!(p->flags & PF_KTHREAD))
+				set_notify_resume(p);
+			goto out;
+		}
+#endif
 		if (task_on_rq_queued(p)) {
 			update_rq_clock(rq);
 			rq = __migrate_task(rq, &rf, p, arg->dest_cpu);

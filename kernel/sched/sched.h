@@ -2986,6 +2986,16 @@ static inline cpumask_t *alloc_user_cpus_ptr(int node)
 	return kmalloc_node(size, GFP_KERNEL, node);
 }
 
+/* the stack of a task in the middle of a system call belongs to its CPU */
+static inline bool task_may_leave(struct task_struct *p)
+{
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+	return wasm_task_movable(p);
+#else
+	return true;
+#endif
+}
+
 static inline struct task_struct *get_push_task(struct rq *rq)
 {
 	struct task_struct *p = rq->donor;
@@ -2998,7 +3008,7 @@ static inline struct task_struct *get_push_task(struct rq *rq)
 	if (p->nr_cpus_allowed == 1)
 		return NULL;
 
-	if (p->migration_disabled)
+	if (p->migration_disabled || !task_may_leave(p))
 		return NULL;
 
 	rq->push_busy = true;
@@ -4218,7 +4228,7 @@ void move_queued_task_locked(struct rq *src_rq, struct rq *dst_rq, struct task_s
 static inline
 bool task_is_pushable(struct rq *rq, struct task_struct *p, int cpu)
 {
-	if (!task_on_cpu(rq, p) &&
+	if (!task_on_cpu(rq, p) && task_may_leave(p) &&
 	    cpumask_test_cpu(cpu, &p->cpus_mask))
 		return true;
 

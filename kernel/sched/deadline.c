@@ -3032,7 +3032,8 @@ static struct task_struct *pick_next_pushable_dl_task(struct rq *rq)
 	while (next_node) {
 		i = __node_2_pdl(next_node);
 		/* skip tasks that cannot be migrated */
-		if (!task_on_cpu(rq, i) && !is_migration_disabled(i)) {
+		if (!task_on_cpu(rq, i) && !is_migration_disabled(i) &&
+		    task_may_leave(i)) {
 			p = i;
 			break;
 		}
