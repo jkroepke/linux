@@ -2340,6 +2340,12 @@ static int ram_take(unsigned long nr)
 	}
 	/* free blocks first, then single pages, for which file cache goes */
 	while (nr_ram_taken < nr) {
+		/*
+		 * The programs use more: without this look, the last free page
+		 * would go for nothing, and the OOM killer would come meanwhile.
+		 */
+		if ((long)(nr - nr_ram_taken) > si_mem_available())
+			return -EBUSY;
 		order = min(order, __fls(nr - nr_ram_taken));
 		page = alloc_pages(__GFP_NOWARN | (order ? __GFP_HIGHMEM : GFP_HIGHUSER | __GFP_RETRY_MAYFAIL), order);
 		if (!page) {
