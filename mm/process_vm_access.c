@@ -39,9 +39,10 @@ static int process_vm_rw_pages(struct page **pages,
 		if (copy > len)
 			copy = len;
 
-		if (vm_write)
+		if (vm_write) {
 			copied = copy_page_from_iter(page, offset, copy, iter);
-		else
+			flush_dcache_page(page);
+		} else
 			copied = copy_page_to_iter(page, offset, copy, iter);
 
 		len -= copied;
