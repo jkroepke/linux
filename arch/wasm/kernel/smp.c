@@ -4,7 +4,7 @@
  * of the host, in one shared memory (asm/pcpu.h).
  */
 
-#include <linux/completion.h>
+#include <linux/cpuhotplug.h>
 #include <linux/cpu.h>
 #include <linux/init.h>
 #include <linux/init_task.h>
@@ -25,7 +25,6 @@ struct wasm_pcpu wasm_pcpus[NR_CPUS] = {
 	},
 };
 static unsigned int max_cpus = NR_CPUS;
-static DECLARE_COMPLETION(cpu_running);
 
 static int __init wasm_cpus_setup(char *s)
 {
@@ -101,14 +100,17 @@ void __init wasm_smp_init(void)
 		set_cpu_possible(cpu, true);
 }
 
-int __cpu_up(unsigned int cpu, struct task_struct *idle)
+/*
+ * All CPUs get this before the first of them has to be there: their engines
+ * compile and set up the first code side by side.
+ */
+int arch_cpuhp_kick_ap_alive(unsigned int cpu, struct task_struct *idle)
 {
 	wasm_pcpus[cpu].offset = per_cpu_offset(cpu);
 	wasm_pcpus[cpu].current_task = idle;
 	idle->thread.stack_cpu = cpu;
 	mb();
 	wasm_host_cpu_start(cpu);
-	wait_for_completion(&cpu_running);
 	return 0;
 }
 
@@ -120,9 +122,9 @@ void wasm_start_secondary(void)
 	mmgrab(&init_mm);
 	current->active_mm = &init_mm;
 	wasm_cpu_setup();
+	cpuhp_ap_sync_alive();
 	notify_cpu_starting(cpu);
 	set_cpu_online(cpu, true);
-	complete(&cpu_running);
 	wasm_timer_start();
 	local_irq_enable();
 	cpu_startup_entry(CPUHP_AP_ONLINE_IDLE);

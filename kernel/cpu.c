@@ -394,9 +394,11 @@ void cpuhp_ap_sync_alive(void)
 
 	cpuhp_ap_update_sync_state(SYNC_STATE_ALIVE);
 
-	/* Wait for the control CPU to release it. */
-	while (atomic_read(st) != SYNC_STATE_SHOULD_ONLINE)
-		cpu_relax();
+	/*
+	 * Wait for the control CPU to release it. On wasm this sleeps in
+	 * between, like every wait for another CPU (asm/barrier.h).
+	 */
+	atomic_cond_read_relaxed(st, VAL == SYNC_STATE_SHOULD_ONLINE);
 }
 
 static bool cpuhp_can_boot_ap(unsigned int cpu)

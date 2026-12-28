@@ -77,6 +77,8 @@ different from other ports:
   test-and-set lock, as other guests of a hypervisor have it, brought nothing
   more.
 - All calls of devices run in the worker of CPU 0, the others wait for them.
+- **The other CPUs start side by side** (`HOTPLUG_PARALLEL`): each has to compile
+  and set up its first code, 3 to 4 ms in Node.js on a cloud machine.
 
 A computer with weak memory ordering (Arm) must have the atomic instructions of
 Armv8.1 (LSE) for more than one CPU: only with them is an atomic operation that
