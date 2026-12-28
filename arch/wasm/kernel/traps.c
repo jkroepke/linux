@@ -198,15 +198,10 @@ trace_exit:
 static u64 last_yield;
 #endif
 
-static bool host_waits(void)
-{
-	return wasm_clock_ns() - last_yield >= WASM_YIELD_NS;
-}
-
 /* The host gets a turn if its last one was long ago */
 static void host_turn(void)
 {
-	if (!host_waits())
+	if (wasm_clock_ns() - last_yield < WASM_YIELD_NS)
 		return;
 	wasm_host_yield();
 	last_yield = wasm_clock_ns();
@@ -219,7 +214,10 @@ static void host_turn(void)
 void wasm_cond_poll(void)
 {
 	wasm_cond_count = 0;
-	if (!preempt_count() && !irqs_disabled() && system_state == SYSTEM_RUNNING)
+	if (irqs_disabled())
+		return;
+	wasm_irq_poll();
+	if (!preempt_count() && system_state == SYSTEM_RUNNING)
 		host_turn();
 }
 
@@ -302,7 +300,8 @@ void wasm_user_loop(void)
 	struct pt_regs *regs = current_pt_regs();
 	struct a64_info *info = wasm_cpu_info;
 	u64 slice_start = info->icount;
-	u32 used = WASM_SLICE, calls = 0, look = WASM_CLOCK_CALLS;
+	u32 used = WASM_SLICE, calls = 0, look = 1;
+	u64 began = 0;
 
 	local_irq_enable();
 	for (;;) {
@@ -320,14 +319,15 @@ void wasm_user_loop(void)
 #endif
 			slice_start = info->icount;
 			used = 0;
+			began = wasm_clock_ns();
 		}
 
 		while ((flags = read_thread_flags()) & _TIF_WORK_MASK) {
 			if (flags & _TIF_NEED_RESCHED) {
 				schedule_user();
-				/* tasks that take turns may never end a slice */
+				/* tasks that take turns may not end a slice for long */
 				host_turn();
-				/* others ran: the slice starts again */
+				/* others ran: the slice starts again, but not its time */
 				slice_start = info->icount;
 				used = 0;
 			}
@@ -386,7 +386,7 @@ void wasm_user_loop(void)
 		if (++calls >= look) {
 			calls = 0;
 			look = min(look * 2, WASM_CLOCK_CALLS);
-			if (host_waits()) {
+			if (wasm_clock_ns() - began >= WASM_YIELD_NS) {
 				used = WASM_SLICE;
 				look = 1;
 			}
