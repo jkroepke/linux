@@ -10,7 +10,9 @@
 # newer) then makes the memory and the table 32-bit: pointers stay i64 in
 # the code and are wrapped where they are used as an address. An engine
 # checks the bounds of every access to a 64-bit memory, and not every
-# browser has one.
+# browser has one. It also takes out the functions that nothing refers to,
+# which --whole-archive and --no-gc-sections keep. The code of the others
+# stays the same.
 
 set -e
 
@@ -48,7 +50,8 @@ ${LD} -o vmlinux.wasm64 -mwasm64 \
 	init/version-timestamp.o ${libs} \
 	arch/wasm/kernel/sections-tail.o
 
-${WASM_OPT} --memory64-lowering --table64-lowering ${WASM_OPT_FLAGS} \
+${WASM_OPT} --memory64-lowering --table64-lowering \
+	--remove-unused-module-elements ${WASM_OPT_FLAGS} \
 	--enable-memory64 --enable-bulk-memory --enable-mutable-globals \
 	--enable-threads --enable-sign-ext --enable-nontrapping-float-to-int \
 	-g -o vmlinux.wasm vmlinux.wasm64
