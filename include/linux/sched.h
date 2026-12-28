@@ -2272,6 +2272,9 @@ static inline void clear_task_blocked_on(struct task_struct *p, struct rt_mutex 
 
 static __always_inline bool need_resched(void)
 {
+#ifdef CONFIG_WASM
+	wasm_resched_poll();
+#endif
 	return unlikely(tif_need_resched());
 }
 

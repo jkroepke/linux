@@ -2385,6 +2385,7 @@ static ssize_t pagemap_read(struct file *file, char __user *buf,
 		copied += len;
 		buf += len;
 		count -= len;
+		cond_resched();
 	}
 	*ppos += copied;
 	if (!ret || ret == PM_END_OF_BUFFER)
