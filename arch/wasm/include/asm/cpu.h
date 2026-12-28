@@ -5,7 +5,7 @@
 /*
  * The CPU of user mode: an emulator of AArch64 at EL0 in a module of its
  * own, in the same linear memory. asm/a64_cpu.h is the contract with it (a
- * copy of wasmkernel/cpu/include/a64_cpu.h of tabernetes). Its functions
+ * copy of vm/cpu/include/a64_cpu.h of tabernetes). Its functions
  * are imports. A pointer is an i32 there, although the kernel is built as
  * wasm64: the memory has 32-bit addresses once the module is lowered.
  */
