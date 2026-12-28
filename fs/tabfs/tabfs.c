@@ -34,6 +34,7 @@
 #include <linux/interrupt.h>
 #include <linux/wait.h>
 #include <linux/xarray.h>
+#include <linux/rwsem.h>
 #include <linux/stringhash.h>
 #include <linux/hex.h>
 #include <linux/xattr.h>
@@ -167,6 +168,7 @@ struct tabfs_sb {
 	u32 nlayers;
 	u32 nent;
 	struct mutex lock;		/* directories get their dentries one at a time */
+	struct rw_semaphore writes;	/* export: shared by those that change data, see tabfs_export() */
 	atomic64_t bytes;		/* sum of the sizes of the files */
 	struct xarray links;		/* link id -> inode with several names */
 	struct simple_xattr_cache xattrs;	/* of all inodes */
@@ -182,6 +184,7 @@ struct tabfs_inode {
 	u32 nranges;
 	u32 link;
 	bool populated;
+	bool partial;		/* some of its dentries: there was no memory for the rest */
 	bool opaque, implicit;
 	bool stored;		/* the store of the host has pages */
 	bool own_link;
@@ -382,12 +385,33 @@ static void tabfs_readahead(struct readahead_control *rac)
 	}
 }
 
+/*
+ * A program may have written behind the end of the file through a mapping, up
+ * to the end of the page. These bytes do not count when the file grows.
+ */
+static void tabfs_zero_tail(struct inode *inode)
+{
+	loff_t size = i_size_read(inode);
+	struct folio *folio;
+
+	if (!(size & ~PAGE_MASK))
+		return;
+	folio = filemap_lock_folio(inode->i_mapping, size >> PAGE_SHIFT);
+	if (IS_ERR(folio))
+		return;
+	folio_zero_segment(folio, size & ~PAGE_MASK, PAGE_SIZE);
+	folio_unlock(folio);
+	folio_put(folio);
+}
+
 static int tabfs_write_begin(const struct kiocb *iocb, struct address_space *mapping,
 			     loff_t pos, unsigned int len, struct folio **foliop,
 			     void **fsdata)
 {
 	struct folio *folio;
 
+	if (pos > i_size_read(mapping->host))
+		tabfs_zero_tail(mapping->host);
 	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT, FGP_WRITEBEGIN,
 				    mapping_gfp_mask(mapping));
 	if (IS_ERR(folio))
@@ -445,7 +469,12 @@ static int tabfs_writepages(struct address_space *mapping, struct writeback_cont
 	for (;;) {
 		folio = writeback_iter(mapping, wbc, folio, &err);
 		if (folio) {
+			loff_t left = i_size_read(inode) - folio_pos(folio);
+
 			TABFS_I(inode)->stored = true;
+			/* what a mapping wrote behind the end does not go to the store */
+			if (left > 0 && left < PAGE_SIZE)
+				folio_zero_segment(folio, left, PAGE_SIZE);
 			pages[n].addr = cpu_to_le64((unsigned long)folio_address(folio));
 			pages[n].pgoff = cpu_to_le32(folio->index);
 			pages[n].flag = 0;
@@ -496,10 +525,40 @@ static ssize_t tabfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	return generic_file_read_iter(iocb, to);
 }
 
+/*
+ * The data of a volume stays as it is while its tree goes to the host. Taken
+ * after the lock of the file, always: a truncate has that one already.
+ */
+static void tabfs_start_change(struct tabfs_sb *sbi)
+{
+	if (sbi->export)
+		down_read(&sbi->writes);
+}
+
+static void tabfs_end_change(struct tabfs_sb *sbi)
+{
+	if (sbi->export)
+		up_read(&sbi->writes);
+}
+
 static ssize_t tabfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct tabfs_sb *sbi = inode->i_sb->s_fs_info;
+	ssize_t ret;
+
 	iocb->ki_flags &= ~IOCB_DIRECT;
-	return generic_file_write_iter(iocb, from);
+	inode_lock(inode);
+	ret = generic_write_checks(iocb, from);
+	if (ret > 0) {
+		tabfs_start_change(sbi);
+		ret = __generic_file_write_iter(iocb, from);
+		tabfs_end_change(sbi);
+	}
+	inode_unlock(inode);
+	if (ret > 0)
+		ret = generic_write_sync(iocb, ret);
+	return ret;
 }
 
 static void tabfs_set_size(struct inode *inode, loff_t size)
@@ -507,33 +566,41 @@ static void tabfs_set_size(struct inode *inode, loff_t size)
 	struct tabfs_sb *sbi = inode->i_sb->s_fs_info;
 	struct tabfs_inode *ti = TABFS_I(inode);
 	loff_t old = i_size_read(inode);
-	struct folio *folio = NULL;
 
 	if (size == old)
 		return;
-	/*
-	 * A page that the store of the host has keeps its bytes behind the new
-	 * end there: bring it in, the truncate zeroes them, and it is dirty.
-	 */
-	if (size < old && ti->stored && (size & ~PAGE_MASK)) {
-		folio = read_mapping_folio(inode->i_mapping, size >> PAGE_SHIFT, NULL);
-		if (IS_ERR(folio))
-			folio = NULL;
-	}
+	tabfs_start_change(sbi);
+	if (size > old)
+		tabfs_zero_tail(inode);
 	/* first, so that a read of another CPU does not bring back what is cut off */
 	if (ti->backed > size)
 		WRITE_ONCE(ti->backed, size);
 	truncate_setsize(inode, size);
-	if (folio) {
-		folio_lock(folio);
-		if (folio->mapping)
-			folio_mark_dirty(folio);
-		folio_unlock(folio);
-		folio_put(folio);
-	}
-	if (size < old && ti->stored)
-		tabfs_forget(inode, DIV_ROUND_UP(size, PAGE_SIZE));
 	atomic64_add(size - old, &sbi->bytes);
+	if (size > old)
+		goto done;
+	/*
+	 * The host still has the bytes behind the new end in the last page: in
+	 * its store, or in the blob of a volume, whose next mount knows only the
+	 * size of the file. So that page is written again, with zeroes there.
+	 */
+	if ((size & ~PAGE_MASK) && (ti->stored || (sbi->export && ti->blob))) {
+		struct folio *folio = read_mapping_folio(inode->i_mapping, size >> PAGE_SHIFT, NULL);
+
+		if (!IS_ERR(folio)) {
+			folio_lock(folio);
+			if (folio->mapping) {
+				folio_zero_segment(folio, size & ~PAGE_MASK, PAGE_SIZE);
+				folio_mark_dirty(folio);
+			}
+			folio_unlock(folio);
+			folio_put(folio);
+		}
+	}
+	if (ti->stored)
+		tabfs_forget(inode, DIV_ROUND_UP(size, PAGE_SIZE));
+done:
+	tabfs_end_change(sbi);
 }
 
 static int tabfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *iattr)
@@ -555,13 +622,16 @@ static int tabfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct 
 
 /*
  * simple_getattr() does not know mounts that map the owners. And a file of
- * the image has its blocks also when it is not in memory, as du expects it.
+ * the image has its blocks also when it is not in memory, as du expects it,
+ * and so has one whose pages went to the store of the host: tar -S takes a file
+ * without blocks for one that is only a hole.
  */
 static int tabfs_getattr(struct mnt_idmap *idmap, const struct path *path,
 			 struct kstat *stat, u32 request_mask, unsigned int query_flags)
 {
 	struct inode *inode = d_inode(path->dentry);
-	u64 pages = DIV_ROUND_UP_ULL(READ_ONCE(TABFS_I(inode)->backed), PAGE_SIZE);
+	struct tabfs_inode *ti = TABFS_I(inode);
+	u64 pages = DIV_ROUND_UP_ULL(ti->stored ? i_size_read(inode) : READ_ONCE(ti->backed), PAGE_SIZE);
 
 	generic_fillattr(idmap, request_mask, inode, stat);
 	stat->blocks = max_t(u64, inode->i_mapping->nrpages, pages) << (PAGE_SHIFT - 9);
@@ -571,17 +641,23 @@ static int tabfs_getattr(struct mnt_idmap *idmap, const struct path *path,
 static long tabfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 {
 	struct inode *inode = file_inode(file);
+	int err = 0;
 
 	/* there are no blocks to reserve: only the size can change */
 	if (mode & ~FALLOC_FL_KEEP_SIZE)
 		return -EOPNOTSUPP;
 	inode_lock(inode);
 	if (!(mode & FALLOC_FL_KEEP_SIZE) && offset + len > i_size_read(inode)) {
-		tabfs_set_size(inode, offset + len);
-		inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
+		err = inode_newsize_ok(inode, offset + len);
+		if (!err)
+			err = file_modified(file);
+		if (!err) {
+			tabfs_set_size(inode, offset + len);
+			inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
+		}
 	}
 	inode_unlock(inode);
-	return 0;
+	return err;
 }
 
 static const struct file_operations tabfs_file_fops = {
@@ -742,12 +818,16 @@ static void tabfs_add_range(struct tabfs_inode *ti, u32 layer, const struct tabf
 {
 	u32 flags = le32_to_cpu(e->nlink);
 
-	if (ti->opaque || !ti->ranges)
+	if (!ti->ranges)
 		return;
+	/* also of an opaque one: only what is in it is hidden */
 	if (ti->implicit && !(flags & TABFS_IMPLICIT)) {
 		tabfs_attrs(&ti->vfs_inode, e);
 		ti->implicit = false;
 	}
+	/* the last: after an error, tabfs_populate() comes here again with the same layers */
+	if (ti->opaque || (ti->nranges && ti->ranges[ti->nranges - 1].layer >= layer))
+		return;
 	if (le32_to_cpu(e->b)) {
 		ti->ranges[ti->nranges].layer = layer;
 		ti->ranges[ti->nranges].first = le32_to_cpu(e->a);
@@ -756,6 +836,13 @@ static void tabfs_add_range(struct tabfs_inode *ti, u32 layer, const struct tabf
 	}
 	if (flags & TABFS_OPAQUE)
 		ti->opaque = true;
+}
+
+/* a layer deleted the directory, or has something else there: the ones below do not count */
+static void tabfs_end_ranges(struct tabfs_inode *ti)
+{
+	ti->opaque = true;
+	ti->implicit = false;
 }
 
 /* the inode of an entry of the index of a layer */
@@ -851,14 +938,15 @@ struct tabfs_wh {
 /*
  * The children of a directory become dentries: what its layers have, the
  * upper before the lower. A name that an upper layer has or deleted hides
- * the ones below; a directory in several layers gets the ranges of all.
+ * the ones below; a directory in several layers gets the ranges of all, down
+ * to a layer that deleted it.
  */
 static int tabfs_populate(struct inode *dir, struct dentry *parent)
 {
 	struct tabfs_sb *sbi = dir->i_sb->s_fs_info;
 	struct tabfs_inode *ti = TABFS_I(dir);
 	struct tabfs_wh *wh = NULL;
-	u32 r, i, nwh = 0, cap = 0, subdirs = 0;
+	u32 r, i, nwh = 0, cap = 0;
 	int err = 0;
 
 	/* with the dentries that another CPU made */
@@ -876,7 +964,7 @@ static int tabfs_populate(struct inode *dir, struct dentry *parent)
 			struct inode *inode;
 			u32 w;
 
-			if (r) {
+			if (r || ti->partial) {
 				for (w = 0; w < nwh; w++)
 					if (wh[w].range < r && wh[w].len == q.len && !memcmp(wh[w].name, q.name, q.len))
 						break;
@@ -887,6 +975,8 @@ static int tabfs_populate(struct inode *dir, struct dentry *parent)
 				if (dentry) {
 					if (d_is_dir(dentry) && S_ISDIR(mode))
 						tabfs_add_range(TABFS_I(d_inode(dentry)), ti->ranges[r].layer, e);
+					else if (d_is_dir(dentry))
+						tabfs_end_ranges(TABFS_I(d_inode(dentry)));
 					dput(dentry);
 					continue;
 				}
@@ -921,11 +1011,14 @@ static int tabfs_populate(struct inode *dir, struct dentry *parent)
 			d_make_persistent(dentry, inode);
 			dput(dentry);
 			if (S_ISDIR(mode))
-				subdirs++;
+				inc_nlink(dir);
 		}
 	}
-	if (!err && !ti->populated) {
-		set_nlink(dir, 2 + subdirs);
+	if (err) {
+		ti->partial = true;
+	} else if (!ti->populated) {
+		/* the one of "." */
+		inc_nlink(dir);
 		ti->nranges = 0;
 		smp_store_release(&ti->populated, true);
 	}
@@ -1101,7 +1194,7 @@ static struct inode *tabfs_alloc_inode(struct super_block *sb)
 	ti->backed = 0;
 	ti->ranges = NULL;
 	ti->nranges = ti->link = 0;
-	ti->populated = ti->stored = ti->own_link = false;
+	ti->populated = ti->partial = ti->stored = ti->own_link = false;
 	ti->opaque = ti->implicit = false;
 	INIT_LIST_HEAD_RCU(&ti->xattrs);
 	return &ti->vfs_inode;
@@ -1181,6 +1274,10 @@ static int tabfs_emit(struct tabfs_exp *x, u32 parent, struct dentry *dentry)
 	if (S_ISREG(inode->i_mode)) {
 		u64 size = i_size_read(inode);
 
+		/* what was written since sync_inodes_sb() */
+		if (mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
+		    mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK))
+			filemap_write_and_wait(inode->i_mapping);
 		rec->blob = cpu_to_le32(ti->blob);
 		rec->blob_off_lo = cpu_to_le32((u32)ti->blob_off);
 		rec->blob_off_hi = cpu_to_le32((u32)(ti->blob_off >> 32));
@@ -1200,81 +1297,96 @@ static int tabfs_emit(struct tabfs_exp *x, u32 parent, struct dentry *dentry)
 	return 0;
 }
 
+/* the inodes of a mount that goes to the host, breadth first */
+struct tabfs_tree {
+	struct { struct dentry *dentry; u32 parent; } *all;
+	u32 n, cap;
+	u32 locked;		/* up to here, the directories are locked */
+};
+
+/* locks a directory, which gets its dentries, and adds what is in it */
+static int tabfs_tree_add(struct tabfs_tree *t, u32 at)
+{
+	struct dentry *dir = t->all[at].dentry, *child;
+	struct inode *inode = d_inode(dir);
+	u32 n = 0;
+	int err;
+
+	inode_lock_shared(inode);
+	t->locked = at + 1;
+	err = tabfs_populate(inode, dir);
+	if (err)
+		return err;
+	spin_lock(&dir->d_lock);
+	hlist_for_each_entry(child, &dir->d_children, d_sib)
+		if (simple_positive(child))
+			n++;
+	spin_unlock(&dir->d_lock);
+	if (t->n + n > t->cap) {
+		u32 cap = max(t->cap * 2, t->n + n);
+		void *more = kvrealloc(t->all, cap * sizeof(*t->all), GFP_KERNEL);
+
+		if (!more)
+			return -ENOMEM;
+		t->all = more;
+		t->cap = cap;
+	}
+	spin_lock(&dir->d_lock);
+	hlist_for_each_entry(child, &dir->d_children, d_sib) {
+		if (t->n < t->cap && simple_positive(child)) {
+			t->all[t->n].dentry = dget(child);
+			t->all[t->n++].parent = at;
+		}
+	}
+	spin_unlock(&dir->d_lock);
+	return 0;
+}
+
 /*
- * The whole tree, breadth first: every directory gets its dentries (the
- * volume of a pod is small). The dirty pages went to the store before
- * (sync_inodes_sb), so the host can put every file together.
+ * The whole tree of a volume. Every directory gets its dentries (the volume
+ * of a pod is small). Most dirty pages went to the store before
+ * (sync_inodes_sb), tabfs_emit() writes the others.
+ *
+ * What the host gets must be the volume of one moment, because it is what a
+ * program finds after a crash. So no name comes or goes meanwhile: a file on
+ * its way from a directory that is still to come to one that is done would be
+ * in none, and the host would forget it. And no file is written or cut, except
+ * through a mapping. The locks are taken in the order of everybody else: the
+ * directories from the top, then the data (tabfs_start_change()).
+ *
+ * The dentries stay until the host has the tree: the data of a file goes with
+ * its last name.
  */
 static int tabfs_export(struct super_block *sb)
 {
 	struct tabfs_sb *sbi = sb->s_fs_info;
 	struct tabfs_exp x = {};
-	struct { struct dentry *dentry; u32 rec; } *queue, *more;
-	u32 qn = 0, qcap = 64, qi;
-	int err;
+	struct tabfs_tree t = { .cap = 256 };
+	int err = 0;
+	u32 i;
 
-	queue = kvmalloc_array(qcap, sizeof(*queue), GFP_KERNEL);
-	if (!queue)
+	t.all = kvmalloc_array(t.cap, sizeof(*t.all), GFP_KERNEL);
+	if (!t.all)
 		return -ENOMEM;
-	err = tabfs_emit(&x, ~0U, sb->s_root);
-	if (!err) {
-		queue[0].dentry = dget(sb->s_root);
-		queue[0].rec = 0;
-		qn = 1;
-	}
-	for (qi = 0; qi < qn && !err; qi++) {
-		struct dentry *dir = queue[qi].dentry, *child, **kids;
-		struct inode *inode = d_inode(dir);
-		u32 n = 0, nk = 0, i;
-
-		inode_lock_shared(inode);
-		err = tabfs_populate(inode, dir);
-		spin_lock(&dir->d_lock);
-		hlist_for_each_entry(child, &dir->d_children, d_sib)
-			if (simple_positive(child))
-				n++;
-		spin_unlock(&dir->d_lock);
-		kids = n && !err ? kvmalloc_array(n, sizeof(*kids), GFP_KERNEL) : NULL;
-		if (kids) {
-			spin_lock(&dir->d_lock);
-			hlist_for_each_entry(child, &dir->d_children, d_sib)
-				if (nk < n && simple_positive(child))
-					kids[nk++] = dget(child);
-			spin_unlock(&dir->d_lock);
-		} else if (n && !err) {
-			err = -ENOMEM;
-		}
-		inode_unlock_shared(inode);
-		for (i = 0; i < nk; i++) {
-			u32 rec = x.n;
-
-			if (!err)
-				err = tabfs_emit(&x, queue[qi].rec, kids[i]);
-			if (!err && d_is_dir(kids[i])) {
-				if (qn == qcap) {
-					more = kvrealloc(queue, 2 * qcap * sizeof(*queue), GFP_KERNEL);
-					if (more) {
-						queue = more;
-						qcap *= 2;
-					} else {
-						err = -ENOMEM;
-					}
-				}
-				if (!err) {
-					queue[qn].dentry = kids[i];
-					queue[qn++].rec = rec;
-					continue;
-				}
-			}
-			dput(kids[i]);
-		}
-		kvfree(kids);
-	}
+	t.all[t.n].dentry = dget(sb->s_root);
+	t.all[t.n++].parent = ~0U;
+	mutex_lock(&sb->s_vfs_rename_mutex);
+	for (i = 0; i < t.n && !err; i++)
+		if (d_is_dir(t.all[i].dentry))
+			err = tabfs_tree_add(&t, i);
+	down_write(&sbi->writes);
+	for (i = 0; i < t.n && !err; i++)
+		err = tabfs_emit(&x, t.all[i].parent, t.all[i].dentry);
 	if (!err)
 		err = wasm_host_tabfs_export(sbi->index, WASM_PTR(x.buf), x.len, x.n);
-	for (qi = 0; qi < qn; qi++)
-		dput(queue[qi].dentry);
-	kvfree(queue);
+	up_write(&sbi->writes);
+	for (i = 0; i < t.locked; i++)
+		if (d_is_dir(t.all[i].dentry))
+			inode_unlock_shared(d_inode(t.all[i].dentry));
+	mutex_unlock(&sb->s_vfs_rename_mutex);
+	for (i = 0; i < t.n; i++)
+		dput(t.all[i].dentry);
+	kvfree(t.all);
 	kvfree(x.buf);
 	return err < 0 ? err : 0;
 }
@@ -1372,6 +1484,7 @@ static int tabfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	u32 n;
 
 	mutex_init(&sbi->lock);
+	init_rwsem(&sbi->writes);
 	xa_init(&sbi->links);
 	sbi->layers = kcalloc(TABFS_LAYERS, sizeof(*sbi->layers), GFP_KERNEL);
 	if (!sbi->layers)
@@ -1413,7 +1526,8 @@ static int tabfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			sbi->size = (u64)le32_to_cpu(hdr->size_kb) << 10;
 	}
 
-	sb->s_maxbytes = MAX_LFS_FILESIZE;
+	/* the host gets the number of a page in 32 bits */
+	sb->s_maxbytes = min_t(u64, MAX_LFS_FILESIZE, (u64)U32_MAX << PAGE_SHIFT);
 	sb->s_blocksize = PAGE_SIZE;
 	sb->s_blocksize_bits = PAGE_SHIFT;
 	sb->s_magic = TABFS_MAGIC;
