@@ -24,6 +24,7 @@
 #include <linux/fs.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
+#include <linux/generic-radix-tree.h>
 #include <linux/pagemap.h>
 #include <linux/writeback.h>
 #include <linux/backing-dev.h>
@@ -115,6 +116,13 @@ WASM_HOSTDEV(tabfs_drop) void wasm_host_tabfs_drop(u32 ino, u32 from);
  */
 WASM_HOSTDEV(tabfs_stores) int wasm_host_tabfs_stores(u32 ino, wasm_ptr_t pages, u32 n);
 WASM_HOSTDEV(tabfs_export) int wasm_host_tabfs_export(u32 id, wasm_ptr_t buf, u32 len, u32 n);
+/*
+ * A tree that is larger than one buffer: its entries before the last ones,
+ * which go with tabfs_export. Or what kept it from being whole.
+ */
+WASM_HOSTDEV(tabfs_export_part) int wasm_host_tabfs_export_part(u32 id, wasm_ptr_t buf, u32 len,
+		u32 n);
+WASM_HOSTDEV(tabfs_export_fail) void wasm_host_tabfs_export_fail(u32 id, int err);
 
 /*
  * The same with the mount, for a host that keeps the pages of a mount in a
@@ -387,21 +395,39 @@ static void tabfs_readahead(struct readahead_control *rac)
 
 /*
  * A program may have written behind the end of the file through a mapping, up
- * to the end of the page. These bytes do not count when the file grows.
+ * to the end of the page. These bytes do not count when the file grows. Nor do
+ * those that the last page has on the disk of a volume: here they are behind
+ * the end of what the blob has, but the next mount knows only the new size. So
+ * that page is written again.
  */
-static void tabfs_zero_tail(struct inode *inode)
+static int tabfs_zero_tail(struct inode *inode)
 {
+	struct tabfs_sb *sbi = inode->i_sb->s_fs_info;
+	struct tabfs_inode *ti = TABFS_I(inode);
 	loff_t size = i_size_read(inode);
+	bool saved = sbi->export && ti->blob && ti->backed > (size & PAGE_MASK);
 	struct folio *folio;
 
 	if (!(size & ~PAGE_MASK))
-		return;
-	folio = filemap_lock_folio(inode->i_mapping, size >> PAGE_SHIFT);
-	if (IS_ERR(folio))
-		return;
-	folio_zero_segment(folio, size & ~PAGE_MASK, PAGE_SIZE);
+		return 0;
+	if (saved) {
+		folio = read_mapping_folio(inode->i_mapping, size >> PAGE_SHIFT, NULL);
+		if (IS_ERR(folio))
+			return PTR_ERR(folio);
+		folio_lock(folio);
+	} else {
+		folio = filemap_lock_folio(inode->i_mapping, size >> PAGE_SHIFT);
+		if (IS_ERR(folio))
+			return 0;
+	}
+	if (folio->mapping) {
+		folio_zero_segment(folio, size & ~PAGE_MASK, PAGE_SIZE);
+		if (saved)
+			folio_mark_dirty(folio);
+	}
 	folio_unlock(folio);
 	folio_put(folio);
+	return 0;
 }
 
 static int tabfs_write_begin(const struct kiocb *iocb, struct address_space *mapping,
@@ -410,8 +436,12 @@ static int tabfs_write_begin(const struct kiocb *iocb, struct address_space *map
 {
 	struct folio *folio;
 
-	if (pos > i_size_read(mapping->host))
-		tabfs_zero_tail(mapping->host);
+	if (pos > i_size_read(mapping->host)) {
+		int err = tabfs_zero_tail(mapping->host);
+
+		if (err)
+			return err;
+	}
 	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT, FGP_WRITEBEGIN,
 				    mapping_gfp_mask(mapping));
 	if (IS_ERR(folio))
@@ -561,17 +591,21 @@ static ssize_t tabfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	return ret;
 }
 
-static void tabfs_set_size(struct inode *inode, loff_t size)
+static int tabfs_set_size(struct inode *inode, loff_t size)
 {
 	struct tabfs_sb *sbi = inode->i_sb->s_fs_info;
 	struct tabfs_inode *ti = TABFS_I(inode);
 	loff_t old = i_size_read(inode);
+	int err = 0;
 
 	if (size == old)
-		return;
+		return 0;
 	tabfs_start_change(sbi);
-	if (size > old)
-		tabfs_zero_tail(inode);
+	if (size > old) {
+		err = tabfs_zero_tail(inode);
+		if (err)
+			goto done;
+	}
 	/* first, so that a read of another CPU does not bring back what is cut off */
 	if (ti->backed > size)
 		WRITE_ONCE(ti->backed, size);
@@ -601,6 +635,7 @@ static void tabfs_set_size(struct inode *inode, loff_t size)
 		tabfs_forget(inode, DIV_ROUND_UP(size, PAGE_SIZE));
 done:
 	tabfs_end_change(sbi);
+	return err;
 }
 
 static int tabfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *iattr)
@@ -612,9 +647,13 @@ static int tabfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct 
 	if (err)
 		return err;
 	if ((iattr->ia_valid & ATTR_SIZE) && S_ISREG(inode->i_mode)) {
-		if (iattr->ia_size != i_size_read(inode))
+		bool other = iattr->ia_size != i_size_read(inode);
+
+		err = tabfs_set_size(inode, iattr->ia_size);
+		if (err)
+			return err;
+		if (other)
 			inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
-		tabfs_set_size(inode, iattr->ia_size);
 	}
 	setattr_copy(idmap, inode, iattr);
 	return 0;
@@ -651,10 +690,10 @@ static long tabfs_fallocate(struct file *file, int mode, loff_t offset, loff_t l
 		err = inode_newsize_ok(inode, offset + len);
 		if (!err)
 			err = file_modified(file);
-		if (!err) {
-			tabfs_set_size(inode, offset + len);
+		if (!err)
+			err = tabfs_set_size(inode, offset + len);
+		if (!err)
 			inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
-		}
 	}
 	inode_unlock(inode);
 	return err;
@@ -1230,10 +1269,17 @@ static void tabfs_evict_inode(struct inode *inode)
 
 /* ---- the tree for the host ---- */
 
+/*
+ * It goes to the host in parts of this size, and the list of its dentries is
+ * in small pieces too: the memory of a pod in use has no large block, and a
+ * volume that cannot be handed over is not saved.
+ */
+#define TABFS_EXP_SIZE	SZ_32K
+
 struct tabfs_exp {
 	void *buf;
-	size_t len, cap;
-	u32 n;
+	u32 len, n;		/* what the host does not have yet */
+	u32 id;
 };
 
 static int tabfs_emit(struct tabfs_exp *x, u32 parent, struct dentry *dentry)
@@ -1251,16 +1297,16 @@ static int tabfs_emit(struct tabfs_exp *x, u32 parent, struct dentry *dentry)
 	if (S_ISLNK(inode->i_mode) && inode->i_link)
 		linklen = strlen(inode->i_link);
 	need = sizeof(*rec) + ALIGN(namelen + linklen, 4);
-	if (x->len + need > x->cap) {
-		size_t cap = max(x->cap * 2, x->len + need + (64 << 10));
-		void *more = kvrealloc(x->buf, cap, GFP_KERNEL);
+	if (x->len + need > TABFS_EXP_SIZE) {
+		int err = need > TABFS_EXP_SIZE ? -ENAMETOOLONG :
+			wasm_host_tabfs_export_part(x->id, WASM_PTR(x->buf), x->len, x->n);
 
-		if (!more) {
+		if (err < 0) {
 			release_dentry_name_snapshot(&name);
-			return -ENOMEM;
+			return err;
 		}
-		x->buf = more;
-		x->cap = cap;
+		x->len = 0;
+		x->n = 0;
 	}
 	rec = x->buf + x->len;
 	memset(rec, 0, need);
@@ -1298,18 +1344,23 @@ static int tabfs_emit(struct tabfs_exp *x, u32 parent, struct dentry *dentry)
 }
 
 /* the inodes of a mount that goes to the host, breadth first */
+struct tabfs_node {
+	struct dentry *dentry;
+	u32 parent;
+};
+
 struct tabfs_tree {
-	struct { struct dentry *dentry; u32 parent; } *all;
-	u32 n, cap;
+	GENRADIX(struct tabfs_node) all;
+	u32 n;
 	u32 locked;		/* up to here, the directories are locked */
 };
 
 /* locks a directory, which gets its dentries, and adds what is in it */
 static int tabfs_tree_add(struct tabfs_tree *t, u32 at)
 {
-	struct dentry *dir = t->all[at].dentry, *child;
+	struct dentry *dir = genradix_ptr(&t->all, at)->dentry, *child;
 	struct inode *inode = d_inode(dir);
-	u32 n = 0;
+	u32 n = 0, i;
 	int err;
 
 	inode_lock_shared(inode);
@@ -1322,20 +1373,17 @@ static int tabfs_tree_add(struct tabfs_tree *t, u32 at)
 		if (simple_positive(child))
 			n++;
 	spin_unlock(&dir->d_lock);
-	if (t->n + n > t->cap) {
-		u32 cap = max(t->cap * 2, t->n + n);
-		void *more = kvrealloc(t->all, cap * sizeof(*t->all), GFP_KERNEL);
-
-		if (!more)
+	for (i = 0; i < n; i++)
+		if (!genradix_ptr_alloc(&t->all, t->n + i, GFP_KERNEL))
 			return -ENOMEM;
-		t->all = more;
-		t->cap = cap;
-	}
 	spin_lock(&dir->d_lock);
 	hlist_for_each_entry(child, &dir->d_children, d_sib) {
-		if (t->n < t->cap && simple_positive(child)) {
-			t->all[t->n].dentry = dget(child);
-			t->all[t->n++].parent = at;
+		if (n && simple_positive(child)) {
+			struct tabfs_node *node = genradix_ptr(&t->all, t->n++);
+
+			node->dentry = dget(child);
+			node->parent = at;
+			n--;
 		}
 	}
 	spin_unlock(&dir->d_lock);
@@ -1343,9 +1391,9 @@ static int tabfs_tree_add(struct tabfs_tree *t, u32 at)
 }
 
 /*
- * The whole tree of a volume. Every directory gets its dentries (the volume
- * of a pod is small). Most dirty pages went to the store before
- * (sync_inodes_sb), tabfs_emit() writes the others.
+ * The whole tree of a volume. Every directory gets its dentries. Most dirty
+ * pages went to the store before (sync_inodes_sb), tabfs_emit() writes the
+ * others.
  *
  * What the host gets must be the volume of one moment, because it is what a
  * program finds after a crash. So no name comes or goes meanwhile: a file on
@@ -1360,43 +1408,60 @@ static int tabfs_tree_add(struct tabfs_tree *t, u32 at)
 static int tabfs_export(struct super_block *sb)
 {
 	struct tabfs_sb *sbi = sb->s_fs_info;
-	struct tabfs_exp x = {};
-	struct tabfs_tree t = { .cap = 256 };
-	int err = 0;
+	struct tabfs_exp x = { .id = sbi->index };
+	struct tabfs_tree t = {};
+	struct tabfs_node *node;
+	bool whole = false;
+	int err = -ENOMEM;
 	u32 i;
 
-	t.all = kvmalloc_array(t.cap, sizeof(*t.all), GFP_KERNEL);
-	if (!t.all)
-		return -ENOMEM;
-	t.all[t.n].dentry = dget(sb->s_root);
-	t.all[t.n++].parent = ~0U;
+	genradix_init(&t.all);
+	x.buf = kmalloc(TABFS_EXP_SIZE, GFP_KERNEL);
+	node = genradix_ptr_alloc(&t.all, 0, GFP_KERNEL);
+	if (!x.buf || !node)
+		goto out;
+	node->dentry = dget(sb->s_root);
+	node->parent = ~0U;
+	t.n = 1;
+	err = 0;
 	mutex_lock(&sb->s_vfs_rename_mutex);
 	for (i = 0; i < t.n && !err; i++)
-		if (d_is_dir(t.all[i].dentry))
+		if (d_is_dir(genradix_ptr(&t.all, i)->dentry))
 			err = tabfs_tree_add(&t, i);
 	down_write(&sbi->writes);
-	for (i = 0; i < t.n && !err; i++)
-		err = tabfs_emit(&x, t.all[i].parent, t.all[i].dentry);
-	if (!err)
-		err = wasm_host_tabfs_export(sbi->index, WASM_PTR(x.buf), x.len, x.n);
+	for (i = 0; i < t.n && !err; i++) {
+		node = genradix_ptr(&t.all, i);
+		err = tabfs_emit(&x, node->parent, node->dentry);
+	}
+	if (!err) {
+		whole = true;
+		err = min(wasm_host_tabfs_export(x.id, WASM_PTR(x.buf), x.len, x.n), 0);
+	}
 	up_write(&sbi->writes);
-	for (i = 0; i < t.locked; i++)
-		if (d_is_dir(t.all[i].dentry))
-			inode_unlock_shared(d_inode(t.all[i].dentry));
+	for (i = 0; i < t.locked; i++) {
+		node = genradix_ptr(&t.all, i);
+		if (d_is_dir(node->dentry))
+			inode_unlock_shared(d_inode(node->dentry));
+	}
 	mutex_unlock(&sb->s_vfs_rename_mutex);
 	for (i = 0; i < t.n; i++)
-		dput(t.all[i].dentry);
-	kvfree(t.all);
-	kvfree(x.buf);
-	return err < 0 ? err : 0;
+		dput(genradix_ptr(&t.all, i)->dentry);
+out:
+	/* what was written is not saved, and the host has to say so: sync(2) does not */
+	if (err && !whole)
+		wasm_host_tabfs_export_fail(x.id, err);
+	genradix_free(&t.all);
+	kfree(x.buf);
+	return err;
 }
 
 static int tabfs_sync_fs(struct super_block *sb, int wait)
 {
 	struct tabfs_sb *sbi = sb->s_fs_info;
 
-	if (wait && sbi->export)
-		tabfs_export(sb);
+	/* the last sync of an unmount comes when the names are gone (tabfs_kill_sb) */
+	if (wait && sbi->export && sb->s_root)
+		return tabfs_export(sb);
 	return 0;
 }
 
@@ -1588,6 +1653,8 @@ static void tabfs_kill_sb(struct super_block *sb)
 		struct inode *inode;
 		unsigned long link;
 
+		if (sbi->export)
+			sync_filesystem(sb);
 		/* the inodes that their names of the image kept */
 		xa_for_each(&sbi->links, link, inode) {
 			xa_erase(&sbi->links, link);
