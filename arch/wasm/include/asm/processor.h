@@ -31,6 +31,8 @@ struct thread_struct {
 	/* of the last fault, for the signal frame */
 	unsigned long	fault_address;
 	unsigned long	fault_code;
+	/* faults in a row in which user code did not run a single instruction */
+	unsigned int	stuck;
 #ifdef CONFIG_SMP
 	/* the CPU that has the stack of the engine, -1: none */
 	int		stack_cpu;

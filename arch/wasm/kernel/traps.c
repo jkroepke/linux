@@ -6,6 +6,8 @@
  * slice.
  */
 
+#include <linux/mm.h>
+#include <linux/oom.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task_stack.h>
@@ -15,6 +17,7 @@
 #include <linux/seccomp.h>
 #include <linux/signal.h>
 #include <linux/smp.h>
+#include <linux/swap.h>
 #include <linux/syscalls.h>
 #include <linux/uaccess.h>
 #include <asm/cpu.h>
@@ -46,6 +49,14 @@ unsigned long wasm_elf_hwcap, wasm_elf_hwcap2;
 #define ESR_FSC_FAULT_L3	0x07
 #define ESR_FSC_PERM_L3		0x0f
 
+/*
+ * An instruction needs a few pages at the same time: its own, and those that it
+ * reads and writes. Without free memory, reclaim may take one of them for the
+ * next one, forever: it finds a page each time, so nobody calls the OOM killer.
+ * So many faults without a single instruction in between are that.
+ */
+#define WASM_STUCK		1000
+
 static void force_fault(int sig, int code, unsigned long addr, unsigned long esr)
 {
 	current->thread.fault_address = addr;
@@ -75,6 +86,23 @@ static void do_fault(struct pt_regs *regs)
 			current->comm, task_pid_nr(current), addr, regs->pc,
 			regs->sp, access);
 	force_fault(sig, si_code, addr, esr);
+}
+
+static void do_stuck(void)
+{
+	struct oom_control oc = {
+		.gfp_mask = GFP_HIGHUSER_MOVABLE,
+	};
+
+	/* a cgroup of a node at its own limit: no other one shall pay for it */
+	if (global_zone_page_state(NR_FREE_PAGES) + ram_on_demand_left() >
+	    2 * totalreserve_pages)
+		return;
+	if (!mutex_trylock(&oom_lock))
+		return;
+	out_of_memory(&oc);
+	mutex_unlock(&oom_lock);
+	current->thread.stuck = 0;
 }
 
 static void do_undef(struct pt_regs *regs)
@@ -245,6 +273,7 @@ void wasm_user_loop(void)
 	local_irq_enable();
 	for (;;) {
 		unsigned long flags;
+		u32 ran;
 		int ev;
 
 		if (used >= WASM_SLICE) {
@@ -281,15 +310,25 @@ void wasm_user_loop(void)
 		wasm_mm_load(current->mm);
 		ev = a64_run(WASM_PTR(regs), WASM_SLICE - used,
 			     unlikely(flags & _TIF_SINGLESTEP) ? A64_RUN_STEP : 0);
-		used += (u32)(info->icount - slice_start) + WASM_ENTRY_COST;
+		ran = info->icount - slice_start;
+		used += ran + WASM_ENTRY_COST;
 		slice_start = info->icount;
+		if (ran || ev != A64_EV_FAULT)
+			current->thread.stuck = 0;
 
 		switch (ev) {
 		case A64_EV_SYSCALL:
 			do_syscall(regs);
+			/* the step ends before the next instruction */
+			if (unlikely(flags & _TIF_SINGLESTEP) &&
+			    test_thread_flag(TIF_SINGLESTEP))
+				force_sig_fault(SIGTRAP, TRAP_TRACE,
+						(void __user *)regs->pc);
 			break;
 		case A64_EV_FAULT:
 			do_fault(regs);
+			if (unlikely(++current->thread.stuck > WASM_STUCK))
+				do_stuck();
 			break;
 		case A64_EV_UNDEF:
 			do_undef(regs);
