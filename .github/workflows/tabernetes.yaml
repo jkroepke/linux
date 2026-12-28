@@ -17,37 +17,47 @@ concurrency:
   group: tabernetes-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  BRANCH: ${{ github.base_ref || github.ref_name }}
+  # make asks the Makefile of the architecture, and the checkouts have only this one
+  ARCH: wasm
+
 jobs:
-  kernel:
-    name: Build and release
+  version:
+    name: Version
     if: >-
       github.repository_owner == 'jkroepke'
       && startsWith(github.base_ref || github.ref_name, 'tabernetes/')
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 10
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      BRANCH: ${{ github.base_ref || github.ref_name }}
+      contents: read
+    outputs:
+      build: ${{ steps.version.outputs.build }}
+      tag: ${{ steps.version.outputs.tag }}
+      linux: ${{ steps.version.outputs.linux }}
     steps:
+      # The whole tree without its files: git compares it by the hashes
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          filter: blob:none
+          sparse-checkout: |
+            arch/wasm
+            scripts
 
       # A new release when the kernel differs from the last one, not for a
       # change of the workflow or the docs.
       - name: Find the version
         id: version
         run: |
-          prefix="v$(make -s kernelversion)-tabernetes-${BRANCH##*-}."
+          linux="$(make -s kernelversion)"
+          prefix="v$linux-tabernetes-${BRANCH##*-}."
           last="$(git ls-remote --tags --refs origin "refs/tags/${prefix}*" | sed 's#.*refs/tags/##' | sort -V | tail -n 1)"
           build=true
           if [ -n "$last" ]; then
-            git fetch -q --depth 1 origin "refs/tags/$last:refs/tags/$last"
+            git fetch -q --depth 1 --filter=blob:none origin "refs/tags/$last:refs/tags/$last"
             if git diff --quiet "$last" HEAD -- . ':!.github' ':!tabernetes/*.md' ':!tabernetes/*.sh'; then
               build=false
               echo "$last is this kernel" >> "$GITHUB_STEP_SUMMARY"
@@ -57,37 +67,129 @@ jobs:
           {
             echo "build=$build"
             echo "tag=$prefix$((${n:-0} + 1))"
+            echo "linux=$linux"
           } | tee -a "$GITHUB_OUTPUT"
 
+  build:
+    name: Build (${{ matrix.kernel }})
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    strategy:
+      matrix:
+        kernel:
+          - pod
+          - node
+    # compiles faster than the x86 runner, and the kernel is the same
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      # Without the bulk of what no configuration of ours compiles: most of the
+      # time of a full checkout is its download. A file that is missing here
+      # fails the build. Kconfig, Makefiles and tables of system calls have to stay.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/Documentation/**/*.*
+            !/arch/*/**/*.[chS]
+            !/arch/*/boot/dts/
+            /arch/arm64/**
+            /arch/wasm/**
+            !/arch/arm64/boot/dts/**
+            !/drivers/accel/**/*.[ch]
+            !/drivers/gpu/**/*.[ch]
+            !/drivers/infiniband/**/*.[ch]
+            !/drivers/media/**/*.[ch]
+            !/drivers/net/ethernet/**/*.[ch]
+            !/drivers/net/wireless/**/*.[ch]
+            !/drivers/scsi/**/*.[ch]
+            !/drivers/staging/**/*.[ch]
+            !/sound/**/*.[ch]
+            !/tools/perf/
+            !/tools/testing/
+
+      # What ccache kept of the last build. GitHub keeps the caches of pull
+      # requests apart: a build of the branch, and so a release, only gets what
+      # an earlier build of the branch has written.
+      - name: Cache compiled files
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ matrix.kernel }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.kernel }}-
+
       - name: Build
-        if: steps.version.outputs.build == 'true'
         env:
-          TAG: ${{ steps.version.outputs.tag }}
+          KERNEL: ${{ matrix.kernel }}
         run: |
-          docker build -f tabernetes/Dockerfile --output "type=local,dest=$RUNNER_TEMP/out" .
+          mkdir -p "$RUNNER_TEMP/ccache"
+          docker build -f tabernetes/Dockerfile --target "$KERNEL" \
+            --build-context "ccache=$RUNNER_TEMP/ccache" \
+            --output "type=local,dest=$RUNNER_TEMP/build" .
+          rm -rf "$RUNNER_TEMP/ccache"
+          mv "$RUNNER_TEMP/build/ccache" "$RUNNER_TEMP/ccache"
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-${{ matrix.kernel }}
+          path: ${{ runner.temp }}/build/out
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs:
+      - version
+      - build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - name: Download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kernel-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/out
+
+      - name: Pack
+        run: |
           cd "$RUNNER_TEMP/out"
           # The tag names the source of the binary (GPL-2.0).
           echo "${TAG#v}" > kernel/licenses/linux-version.txt
           mkdir release
           tar -czf release/kernel.tar.gz --owner 0 --group 0 -C kernel .
+          tar -tzvf release/kernel.tar.gz
           cp debug/config debug/config-node release/
           (cd release && sha256sum kernel.tar.gz config config-node > SHA256SUMS && cat SHA256SUMS)
 
       - name: Attest
-        if: steps.version.outputs.build == 'true' && github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/out/release/kernel.tar.gz
 
       - name: Release
-        if: steps.version.outputs.build == 'true' && github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request'
         env:
-          TAG: ${{ steps.version.outputs.tag }}
+          LINUX: ${{ needs.version.outputs.linux }}
         run: |
           cat > "$RUNNER_TEMP/notes.md" <<NOTES
-          Linux $(make -s kernelversion) for the pods of [tabernetes](https://github.com/jkroepke/tabernetes).
+          Linux $LINUX for the pods of [tabernetes](https://github.com/jkroepke/tabernetes).
 
           \`kernel.tar.gz\` holds \`vmlinux.wasm\`, the kernel for a Kubernetes node (\`node/vmlinux.wasm\`) and the license, GPL-2.0 with the Linux syscall note. The complete source, with the configuration and the build scripts (\`tabernetes/\`), is this tag: the source archives below. \`config\` and \`config-node\` belong to the same build.
           NOTES
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" \
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/out/release/*
