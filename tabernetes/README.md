@@ -92,6 +92,10 @@ Raspberry Pi 4 has not: tabernetes gives a node one CPU where it cannot know.
 docker build -f tabernetes/Dockerfile --output type=local,dest=out .
 ```
 
+`--target pod` or `--target node` builds only one of the two kernels. CI does
+that in two jobs side by side and gives each the files that `ccache` kept of the
+last build (`--build-context ccache=<directory>`, see the `Dockerfile`).
+
 or with LLVM 20 and Binaryen 134 or newer on the host:
 
 ```bash
