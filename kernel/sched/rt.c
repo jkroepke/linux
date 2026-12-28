@@ -1876,7 +1876,8 @@ static struct task_struct *pick_next_pushable_task(struct rq *rq)
 
 	plist_for_each_entry(i, head, pushable_tasks) {
 		/* skip tasks that cannot be migrated */
-		if (!task_on_cpu(rq, i) && !is_migration_disabled(i)) {
+		if (!task_on_cpu(rq, i) && !is_migration_disabled(i) &&
+		    task_may_leave(i)) {
 			p = i;
 			break;
 		}
