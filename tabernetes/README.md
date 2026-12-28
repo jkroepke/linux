@@ -7,7 +7,7 @@ of the image. This fork exists to build the pod kernels; nothing here goes
 upstream.
 
 The design, the numbers and what was tried are in
-[`wasmkernel/README.md`](https://github.com/jkroepke/tabernetes/blob/main/wasmkernel/README.md)
+[`vm/AGENTS.md`](https://github.com/jkroepke/tabernetes/blob/main/vm/AGENTS.md)
 of tabernetes, with the CPU, the host side in JavaScript and the tests.
 
 ## Branches and releases
@@ -109,4 +109,4 @@ make O=/tmp/node ARCH=wasm LLVM=-20 LD=wasm-ld-20 -j"$(nproc)" vmlinux.wasm
 ```
 
 To try it in a checkout of tabernetes, copy `vmlinux.wasm` to
-`wasmkernel/dist/`, the one of a node to `wasmkernel/dist/node/`.
+`vm/dist/`, the one of a node to `vm/dist/node/`.
