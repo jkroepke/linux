@@ -2,6 +2,7 @@
 
 #include <linux/init.h>
 #include <linux/kobject.h>
+#include <linux/device.h>
 #include <linux/kernel.h>
 #include <linux/console.h>
 #include <linux/memblock.h>
@@ -210,6 +211,54 @@ const struct seq_operations cpuinfo_op = {
 	.stop	= c_stop,
 	.show	= show_cpuinfo,
 };
+
+/*
+ * The same names for the machine, in /sys/class/dmi/id, where programs look for
+ * them (Geekbench, node_exporter). CONFIG_DMIID reads them from the tables of a
+ * firmware, and there is none here.
+ */
+static DEVICE_STRING_ATTR_RO(sys_vendor, 0444, "jkroepke");
+static DEVICE_STRING_ATTR_RO(product_name, 0444, "tabernetes");
+static DEVICE_STRING_ATTR_RO(product_version, 0444, host_release);
+static DEVICE_STRING_ATTR_RO(board_vendor, 0444, "jkroepke");
+static DEVICE_STRING_ATTR_RO(board_name, 0444, "tabernetes");
+
+static struct attribute *wasm_dmi_attrs[] = {
+	&dev_attr_sys_vendor.attr.attr,
+	&dev_attr_product_name.attr.attr,
+	&dev_attr_product_version.attr.attr,
+	&dev_attr_board_vendor.attr.attr,
+	&dev_attr_board_name.attr.attr,
+	NULL
+};
+
+static umode_t wasm_dmi_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+	if (attr == &dev_attr_product_version.attr.attr && !host_release[0])
+		return 0;
+	return attr->mode;
+}
+
+static const struct attribute_group wasm_dmi_group = {
+	.attrs = wasm_dmi_attrs,
+	.is_visible = wasm_dmi_visible,
+};
+__ATTRIBUTE_GROUPS(wasm_dmi);
+
+static const struct class wasm_dmi_class = {
+	.name = "dmi",
+};
+
+static int __init wasm_dmi_init(void)
+{
+	int err = class_register(&wasm_dmi_class);
+
+	if (err)
+		return err;
+	return PTR_ERR_OR_ZERO(device_create_with_groups(&wasm_dmi_class, NULL, 0, NULL,
+							 wasm_dmi_groups, "id"));
+}
+arch_initcall(wasm_dmi_init);
 
 /*
  * Without the block layer there is no /sys/block and no /proc/diskstats, but
