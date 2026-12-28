@@ -142,9 +142,14 @@ static void do_syscall(struct pt_regs *regs)
 	}
 
 	if (unlikely(flags & _TIF_SYSCALL_WORK)) {
-		/* a tracer sees -ENOSYS and may change the call or skip it */
-		regs->regs[0] = -ENOSYS;
-		if (flags & _TIF_SYSCALL_TRACE) {
+		/*
+		 * A tracer sees the first argument in x0 and may change it, or
+		 * the call, or skip it: then x0 is the result. As on arm64, only
+		 * syscall(-1) of the program itself has one already.
+		 */
+		if (regs->syscallno == NO_SYSCALL)
+			regs->regs[0] = -ENOSYS;
+		if (flags & (_TIF_SYSCALL_TRACE | _TIF_SYSCALL_EMU)) {
 			u64 x7 = regs->regs[7];
 			bool ok;
 
@@ -155,6 +160,9 @@ static void do_syscall(struct pt_regs *regs)
 				forget_syscall(regs);
 				goto trace_exit;
 			}
+			/* the tracer does the call itself */
+			if (flags & _TIF_SYSCALL_EMU)
+				goto trace_exit;
 		}
 		if (!seccomp_permit_syscall())
 			goto trace_exit;
@@ -168,8 +176,7 @@ static void do_syscall(struct pt_regs *regs)
 	else
 		regs->regs[0] = -ENOSYS;
 
-	if (likely(!(flags & _TIF_SYSCALL_WORK)))
-		return;
+	/* a tracer may have come during the call: at an event, for example */
 trace_exit:
 	syscall_trace_exit(regs);
 }
@@ -320,8 +327,7 @@ void wasm_user_loop(void)
 		case A64_EV_SYSCALL:
 			do_syscall(regs);
 			/* the step ends before the next instruction */
-			if (unlikely(flags & _TIF_SINGLESTEP) &&
-			    test_thread_flag(TIF_SINGLESTEP))
+			if (unlikely(test_thread_flag(TIF_SINGLESTEP)))
 				force_sig_fault(SIGTRAP, TRAP_TRACE,
 						(void __user *)regs->pc);
 			break;

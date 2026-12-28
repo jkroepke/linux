@@ -14,7 +14,7 @@ long sys_ni_syscall(void);
 
 #define SC_WASM_REGS_TO_ARGS(x, ...)				\
 	__MAP(x,__SC_ARGS					\
-	      ,,regs->orig_x0,,regs->regs[1],,regs->regs[2]	\
+	      ,,regs->regs[0],,regs->regs[1],,regs->regs[2]	\
 	      ,,regs->regs[3],,regs->regs[4],,regs->regs[5])
 
 #define __SYSCALL_DEFINEx(x, name, ...)					\
