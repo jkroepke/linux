@@ -67,6 +67,14 @@ int array_map_alloc_check(union bpf_attr *attr)
 	    attr->map_flags & (BPF_F_MMAPABLE | BPF_F_INNER_MAP))
 		return -EINVAL;
 
+	/*
+	 * A flat vmalloc is a kmalloc: its pages have no refcount, so they
+	 * cannot be mapped to user space. The answer is the one of a kernel
+	 * that does not know the flag, libraries go on without it then.
+	 */
+	if (IS_ENABLED(CONFIG_VMALLOC_FLAT) && attr->map_flags & BPF_F_MMAPABLE)
+		return -EINVAL;
+
 	if (attr->map_type != BPF_MAP_TYPE_PERF_EVENT_ARRAY &&
 	    attr->map_flags & BPF_F_PRESERVE_ELEMS)
 		return -EINVAL;
