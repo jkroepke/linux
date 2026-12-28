@@ -212,13 +212,23 @@ const struct seq_operations cpuinfo_op = {
 	.show	= show_cpuinfo,
 };
 
+/* the name of the machine, which the host can say better */
+static char product_name[64] __ro_after_init = "tabernetes";
+
+static int __init wasm_product_setup(char *s)
+{
+	strscpy(product_name, s);
+	return 0;
+}
+early_param("wasm.product", wasm_product_setup);
+
 /*
- * The same names for the machine, in /sys/class/dmi/id, where programs look for
- * them (Geekbench, node_exporter). CONFIG_DMIID reads them from the tables of a
+ * The names of the machine in /sys/class/dmi/id, where programs look for them
+ * (Geekbench, node_exporter). CONFIG_DMIID reads them from the tables of a
  * firmware, and there is none here.
  */
 static DEVICE_STRING_ATTR_RO(sys_vendor, 0444, "jkroepke");
-static DEVICE_STRING_ATTR_RO(product_name, 0444, "tabernetes");
+static DEVICE_STRING_ATTR_RO(product_name, 0444, product_name);
 static DEVICE_STRING_ATTR_RO(product_version, 0444, host_release);
 static DEVICE_STRING_ATTR_RO(board_vendor, 0444, "jkroepke");
 static DEVICE_STRING_ATTR_RO(board_name, 0444, "tabernetes");
