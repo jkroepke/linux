@@ -164,6 +164,7 @@ struct tabfs_sb {
 	u32 index;			/* option: the index of the host */
 	u64 size;			/* option: what statfs reports, bytes */
 	bool export;			/* option: a sync hands the tree to the host */
+	void *exp;			/* export: the part that is on its way (TABFS_EXP_SIZE) */
 	struct tabfs_layer {
 		void *data;
 		size_t size;
@@ -1272,9 +1273,11 @@ static void tabfs_evict_inode(struct inode *inode)
 /*
  * It goes to the host in parts of this size, and the list of its dentries is
  * in small pieces too: the memory of a pod in use has no large block, and a
- * volume that cannot be handed over is not saved.
+ * volume that cannot be handed over is not saved. The buffer is there from the
+ * mount on: a sync comes every few seconds, and must not end a program for
+ * the lack of a larger block. The longest record has a name and a path.
  */
-#define TABFS_EXP_SIZE	SZ_32K
+#define TABFS_EXP_SIZE	SZ_8K
 
 struct tabfs_exp {
 	void *buf;
@@ -1408,7 +1411,7 @@ static int tabfs_tree_add(struct tabfs_tree *t, u32 at)
 static int tabfs_export(struct super_block *sb)
 {
 	struct tabfs_sb *sbi = sb->s_fs_info;
-	struct tabfs_exp x = { .id = sbi->index };
+	struct tabfs_exp x = { .id = sbi->index, .buf = sbi->exp };
 	struct tabfs_tree t = {};
 	struct tabfs_node *node;
 	bool whole = false;
@@ -1416,15 +1419,15 @@ static int tabfs_export(struct super_block *sb)
 	u32 i;
 
 	genradix_init(&t.all);
-	x.buf = kmalloc(TABFS_EXP_SIZE, GFP_KERNEL);
-	node = genradix_ptr_alloc(&t.all, 0, GFP_KERNEL);
-	if (!x.buf || !node)
-		goto out;
-	node->dentry = dget(sb->s_root);
-	node->parent = ~0U;
-	t.n = 1;
-	err = 0;
+	/* also: one sync at a time has the buffer, and hands over a tree or its failure */
 	mutex_lock(&sb->s_vfs_rename_mutex);
+	node = genradix_ptr_alloc(&t.all, 0, GFP_KERNEL);
+	if (node) {
+		node->dentry = dget(sb->s_root);
+		node->parent = ~0U;
+		t.n = 1;
+		err = 0;
+	}
 	for (i = 0; i < t.n && !err; i++)
 		if (d_is_dir(genradix_ptr(&t.all, i)->dentry))
 			err = tabfs_tree_add(&t, i);
@@ -1443,15 +1446,13 @@ static int tabfs_export(struct super_block *sb)
 		if (d_is_dir(node->dentry))
 			inode_unlock_shared(d_inode(node->dentry));
 	}
-	mutex_unlock(&sb->s_vfs_rename_mutex);
-	for (i = 0; i < t.n; i++)
-		dput(genradix_ptr(&t.all, i)->dentry);
-out:
 	/* what was written is not saved, and the host has to say so: sync(2) does not */
 	if (err && !whole)
 		wasm_host_tabfs_export_fail(x.id, err);
+	mutex_unlock(&sb->s_vfs_rename_mutex);
+	for (i = 0; i < t.n; i++)
+		dput(genradix_ptr(&t.all, i)->dentry);
 	genradix_free(&t.all);
-	kfree(x.buf);
 	return err;
 }
 
@@ -1552,7 +1553,9 @@ static int tabfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	init_rwsem(&sbi->writes);
 	xa_init(&sbi->links);
 	sbi->layers = kcalloc(TABFS_LAYERS, sizeof(*sbi->layers), GFP_KERNEL);
-	if (!sbi->layers)
+	if (sbi->export)
+		sbi->exp = kmalloc(TABFS_EXP_SIZE, GFP_KERNEL);
+	if (!sbi->layers || (sbi->export && !sbi->exp))
 		return -ENOMEM;
 	for (n = 0; n < TABFS_LAYERS; n++) {
 		struct tabfs_layer *l = &sbi->layers[n];
@@ -1671,6 +1674,7 @@ static void tabfs_kill_sb(struct super_block *sb)
 				free_pages_exact(sbi->layers[n].data, sbi->layers[n].size);
 		simple_xattr_cache_cleanup(&sbi->xattrs);
 		kfree(sbi->layers);
+		kfree(sbi->exp);
 		kfree(sbi);
 	}
 }
