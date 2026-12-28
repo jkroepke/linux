@@ -92,10 +92,6 @@ Raspberry Pi 4 has not: tabernetes gives a node one CPU where it cannot know.
 docker build -f tabernetes/Dockerfile --output type=local,dest=out .
 ```
 
-`--target pod` or `--target node` builds only one of the two kernels. CI does
-that in two jobs side by side and gives each the files that `ccache` kept of the
-last build (`--build-context ccache=<directory>`, see the `Dockerfile`).
-
 or with LLVM 20 and Binaryen 134 or newer on the host:
 
 ```bash
@@ -111,6 +107,10 @@ cat arch/wasm/configs/{pod,node,smp}.config > /tmp/node.config
 KCONFIG_ALLCONFIG=/tmp/node.config make O=/tmp/node ARCH=wasm LLVM=-20 LD=wasm-ld-20 allnoconfig
 make O=/tmp/node ARCH=wasm LLVM=-20 LD=wasm-ld-20 -j"$(nproc)" vmlinux.wasm
 ```
+
+`--target pod` or `--target node` builds only one of the two kernels. CI does
+that in two jobs side by side and gives each the files that `ccache` kept of the
+last build (`--build-context ccache=<directory>`, see the `Dockerfile`).
 
 To try it in a checkout of tabernetes, copy `vmlinux.wasm` to
 `vm/dist/`, the one of a node to `vm/dist/node/`.

@@ -87,7 +87,7 @@ jobs:
     steps:
       # Without the bulk of what no configuration of ours compiles: most of the
       # time of a full checkout is its download. A file that is missing here
-      # fails the build. Kconfig and Makefiles have to stay.
+      # fails the build. Kconfig, Makefiles and tables of system calls have to stay.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,10 +97,11 @@ jobs:
           sparse-checkout: |
             /*
             !/Documentation/**/*.*
-            !/arch/*/
-            /arch/arm64/
-            /arch/wasm/
-            !/arch/arm64/boot/dts/
+            !/arch/*/**/*.[chS]
+            !/arch/*/boot/dts/
+            /arch/arm64/**
+            /arch/wasm/**
+            !/arch/arm64/boot/dts/**
             !/drivers/accel/**/*.[ch]
             !/drivers/gpu/**/*.[ch]
             !/drivers/infiniband/**/*.[ch]
