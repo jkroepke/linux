@@ -13,6 +13,8 @@
 #include <linux/export.h>
 #include <linux/notifier.h>
 
+#include "vmalloc.h"
+
 bool is_vmalloc_addr(const void *x)
 {
 	return false;
@@ -221,11 +223,6 @@ EXPORT_SYMBOL_GPL(unregister_vmap_purge_notifier);
 bool vmalloc_dump_obj(void *object)
 {
 	return false;
-}
-
-unsigned long vmalloc_nr_pages(void)
-{
-	return 0;
 }
 
 void __init vmalloc_init(void)

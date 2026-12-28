@@ -83,13 +83,18 @@ static inline int wasm_put_user_fn(size_t size, void __user *to, void *from)
 /*
  * Kernel memory is the linear memory: an access to it does not fault (out
  * of its bounds, the engine ends the kernel). Without these, the generic
- * code would take the kernel address for one of user space.
+ * code would take the kernel address for one of user space. The goto is for
+ * the compiler only: without it, the label of the caller is unused.
  */
 #define HAVE_GET_KERNEL_NOFAULT
-#define __get_kernel_nofault(dst, src, type, err_label)	\
-	(*(type *)(dst) = *(const type *)(src))
-#define __put_kernel_nofault(dst, src, type, err_label)	\
-	(*(type *)(dst) = *(const type *)(src))
+#define __get_kernel_nofault(dst, src, type, err_label)		\
+do {								\
+	*(type *)(dst) = *(const type *)(src);			\
+	if (0)							\
+		goto err_label;					\
+} while (0)
+#define __put_kernel_nofault(dst, src, type, err_label)		\
+	__get_kernel_nofault(dst, src, type, err_label)
 
 #include <asm-generic/uaccess.h>
 

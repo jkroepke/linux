@@ -12,6 +12,7 @@
 #include <linux/timekeeping.h>
 #include <linux/delay.h>
 #include <linux/ptrace.h>
+#include <linux/sched/clock.h>
 #include <linux/sched/task_stack.h>
 #include <asm/host.h>
 #include <asm/irq_regs.h>
