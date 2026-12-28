@@ -2326,6 +2326,7 @@ static unsigned long nr_ram_taken;
 
 static int ram_take(unsigned long nr)
 {
+	bool lower = nr > nr_ram_taken, drained = false;
 	unsigned int order = MAX_PAGE_ORDER;
 	struct page *page;
 
@@ -2343,9 +2344,16 @@ static int ram_take(unsigned long nr)
 		/*
 		 * The programs use more: without this look, the last free page
 		 * would go for nothing, and the OOM killer would come meanwhile.
+		 * A higher limit only takes back what a block was too large.
 		 */
-		if ((long)(nr - nr_ram_taken) > si_mem_available())
-			return -EBUSY;
+		if (lower && (long)(nr - nr_ram_taken) > si_mem_available()) {
+			if (drained)
+				return -EBUSY;
+			/* the lists of the CPUs do not count as free */
+			drain_all_pages(NULL);
+			drained = true;
+			continue;
+		}
 		order = min(order, __fls(nr - nr_ram_taken));
 		page = alloc_pages(__GFP_NOWARN | (order ? __GFP_HIGHMEM : GFP_HIGHUSER | __GFP_RETRY_MAYFAIL), order);
 		if (!page) {
