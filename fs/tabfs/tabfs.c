@@ -383,12 +383,33 @@ static void tabfs_readahead(struct readahead_control *rac)
 	}
 }
 
+/*
+ * A program may have written behind the end of the file through a mapping, up
+ * to the end of the page. These bytes do not count when the file grows.
+ */
+static void tabfs_zero_tail(struct inode *inode)
+{
+	loff_t size = i_size_read(inode);
+	struct folio *folio;
+
+	if (!(size & ~PAGE_MASK))
+		return;
+	folio = filemap_lock_folio(inode->i_mapping, size >> PAGE_SHIFT);
+	if (IS_ERR(folio))
+		return;
+	folio_zero_segment(folio, size & ~PAGE_MASK, PAGE_SIZE);
+	folio_unlock(folio);
+	folio_put(folio);
+}
+
 static int tabfs_write_begin(const struct kiocb *iocb, struct address_space *mapping,
 			     loff_t pos, unsigned int len, struct folio **foliop,
 			     void **fsdata)
 {
 	struct folio *folio;
 
+	if (pos > i_size_read(mapping->host))
+		tabfs_zero_tail(mapping->host);
 	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT, FGP_WRITEBEGIN,
 				    mapping_gfp_mask(mapping));
 	if (IS_ERR(folio))
@@ -446,7 +467,12 @@ static int tabfs_writepages(struct address_space *mapping, struct writeback_cont
 	for (;;) {
 		folio = writeback_iter(mapping, wbc, folio, &err);
 		if (folio) {
+			loff_t left = i_size_read(inode) - folio_pos(folio);
+
 			TABFS_I(inode)->stored = true;
+			/* what a mapping wrote behind the end does not go to the store */
+			if (left > 0 && left < PAGE_SIZE)
+				folio_zero_segment(folio, left, PAGE_SIZE);
 			pages[n].addr = cpu_to_le64((unsigned long)folio_address(folio));
 			pages[n].pgoff = cpu_to_le32(folio->index);
 			pages[n].flag = 0;
@@ -508,33 +534,38 @@ static void tabfs_set_size(struct inode *inode, loff_t size)
 	struct tabfs_sb *sbi = inode->i_sb->s_fs_info;
 	struct tabfs_inode *ti = TABFS_I(inode);
 	loff_t old = i_size_read(inode);
-	struct folio *folio = NULL;
 
 	if (size == old)
 		return;
-	/*
-	 * A page that the store of the host has keeps its bytes behind the new
-	 * end there: bring it in, the truncate zeroes them, and it is dirty.
-	 */
-	if (size < old && ti->stored && (size & ~PAGE_MASK)) {
-		folio = read_mapping_folio(inode->i_mapping, size >> PAGE_SHIFT, NULL);
-		if (IS_ERR(folio))
-			folio = NULL;
-	}
+	if (size > old)
+		tabfs_zero_tail(inode);
 	/* first, so that a read of another CPU does not bring back what is cut off */
 	if (ti->backed > size)
 		WRITE_ONCE(ti->backed, size);
 	truncate_setsize(inode, size);
-	if (folio) {
-		folio_lock(folio);
-		if (folio->mapping)
-			folio_mark_dirty(folio);
-		folio_unlock(folio);
-		folio_put(folio);
-	}
-	if (size < old && ti->stored)
-		tabfs_forget(inode, DIV_ROUND_UP(size, PAGE_SIZE));
 	atomic64_add(size - old, &sbi->bytes);
+	if (size > old)
+		return;
+	/*
+	 * The host still has the bytes behind the new end in the last page: in
+	 * its store, or in the blob of a volume, whose next mount knows only the
+	 * size of the file. So that page is written again, with zeroes there.
+	 */
+	if ((size & ~PAGE_MASK) && (ti->stored || (sbi->export && ti->blob))) {
+		struct folio *folio = read_mapping_folio(inode->i_mapping, size >> PAGE_SHIFT, NULL);
+
+		if (!IS_ERR(folio)) {
+			folio_lock(folio);
+			if (folio->mapping) {
+				folio_zero_segment(folio, size & ~PAGE_MASK, PAGE_SIZE);
+				folio_mark_dirty(folio);
+			}
+			folio_unlock(folio);
+			folio_put(folio);
+		}
+	}
+	if (ti->stored)
+		tabfs_forget(inode, DIV_ROUND_UP(size, PAGE_SIZE));
 }
 
 static int tabfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *iattr)
@@ -556,13 +587,16 @@ static int tabfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct 
 
 /*
  * simple_getattr() does not know mounts that map the owners. And a file of
- * the image has its blocks also when it is not in memory, as du expects it.
+ * the image has its blocks also when it is not in memory, as du expects it,
+ * and so has one whose pages went to the store of the host: tar -S takes a file
+ * without blocks for one that is only a hole.
  */
 static int tabfs_getattr(struct mnt_idmap *idmap, const struct path *path,
 			 struct kstat *stat, u32 request_mask, unsigned int query_flags)
 {
 	struct inode *inode = d_inode(path->dentry);
-	u64 pages = DIV_ROUND_UP_ULL(READ_ONCE(TABFS_I(inode)->backed), PAGE_SIZE);
+	struct tabfs_inode *ti = TABFS_I(inode);
+	u64 pages = DIV_ROUND_UP_ULL(ti->stored ? i_size_read(inode) : READ_ONCE(ti->backed), PAGE_SIZE);
 
 	generic_fillattr(idmap, request_mask, inode, stat);
 	stat->blocks = max_t(u64, inode->i_mapping->nrpages, pages) << (PAGE_SHIFT - 9);
@@ -572,17 +606,23 @@ static int tabfs_getattr(struct mnt_idmap *idmap, const struct path *path,
 static long tabfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 {
 	struct inode *inode = file_inode(file);
+	int err = 0;
 
 	/* there are no blocks to reserve: only the size can change */
 	if (mode & ~FALLOC_FL_KEEP_SIZE)
 		return -EOPNOTSUPP;
 	inode_lock(inode);
 	if (!(mode & FALLOC_FL_KEEP_SIZE) && offset + len > i_size_read(inode)) {
-		tabfs_set_size(inode, offset + len);
-		inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
+		err = inode_newsize_ok(inode, offset + len);
+		if (!err)
+			err = file_modified(file);
+		if (!err) {
+			tabfs_set_size(inode, offset + len);
+			inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
+		}
 	}
 	inode_unlock(inode);
-	return 0;
+	return err;
 }
 
 static const struct file_operations tabfs_file_fops = {
@@ -1431,7 +1471,8 @@ static int tabfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			sbi->size = (u64)le32_to_cpu(hdr->size_kb) << 10;
 	}
 
-	sb->s_maxbytes = MAX_LFS_FILESIZE;
+	/* the host gets the number of a page in 32 bits */
+	sb->s_maxbytes = min_t(u64, MAX_LFS_FILESIZE, (u64)U32_MAX << PAGE_SHIFT);
 	sb->s_blocksize = PAGE_SIZE;
 	sb->s_blocksize_bits = PAGE_SHIFT;
 	sb->s_magic = TABFS_MAGIC;
