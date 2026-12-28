@@ -22,6 +22,7 @@
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
+#include <linux/udp.h>
 #include <net/ip.h>
 #include <net/tcp.h>
 #include <asm/hostdev.h>
@@ -35,12 +36,14 @@ struct wasm_net_seg {
 
 #define WASM_NET_NEEDS_CSUM	1	/* from csum_start, stored at csum_offset */
 #define WASM_NET_TSO		2	/* more than one segment of TCP */
+#define WASM_NET_SIZE_SHIFT	16	/* and the bytes of data in each */
 
 /*
  * net_open: writes the MAC address and the MTU, 0 or a negative errno
  * (no network). net_tx: the frame in @n pieces. net_rx_len: the length of
  * the next frame for the kernel, 0 if there is none. net_rx: writes that
- * frame into the pieces and drops it.
+ * frame into the pieces and drops it; without a piece the host keeps it, and
+ * raises the interrupt again a moment later.
  */
 WASM_HOSTDEV(net_open) int wasm_host_net_open(u8 *mac, u32 *mtu);
 WASM_HOSTDEV(net_tx) int wasm_host_net_tx(const struct wasm_net_seg *segs,
@@ -96,8 +99,10 @@ static netdev_tx_t wasm_net_xmit(struct sk_buff *skb, struct net_device *dev)
 		offset = skb->csum_offset;
 	}
 	if (skb_is_gso(skb))
-		flags |= WASM_NET_TSO;
+		flags |= WASM_NET_TSO |
+			 skb_shinfo(skb)->gso_size << WASM_NET_SIZE_SHIFT;
 
+	skb_tx_timestamp(skb);
 	wasm_host_net_tx(segs, wasm_net_segs(segs, skb), flags, start, offset);
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += skb->len;
@@ -106,28 +111,77 @@ static netdev_tx_t wasm_net_xmit(struct sk_buff *skb, struct net_device *dev)
 }
 
 /*
- * A packet of TCP that is larger than the MTU is several segments in one:
- * TCP and a bridge or a tunnel behind it want to know their size.
+ * The host leaves the checksums of TCP and UDP out. That is fine for a program
+ * here, but this may be a node that passes the packet on to another machine
+ * (VXLAN) or to a program with a TUN device, and they check it. So the skb
+ * looks like one of a socket here: whoever needs the checksum writes it.
+ */
+static void wasm_net_rx_csum(struct sk_buff *skb)
+{
+	const struct iphdr *ip = (const struct iphdr *)skb->data;
+	unsigned int hlen, len, offset;
+	__sum16 *check;
+
+	/* the checksum of a datagram in fragments is there */
+	skb->ip_summed = CHECKSUM_UNNECESSARY;
+	if (skb->protocol != htons(ETH_P_IP) || skb_headlen(skb) < sizeof(*ip) ||
+	    ip_is_fragment(ip))
+		return;
+	if (ip->protocol == IPPROTO_TCP)
+		offset = offsetof(struct tcphdr, check);
+	else if (ip->protocol == IPPROTO_UDP)
+		offset = offsetof(struct udphdr, check);
+	else
+		return;
+	hlen = ip->ihl * 4;
+	len = ntohs(ip->tot_len);
+	if (hlen < sizeof(*ip) || len > skb->len ||
+	    len < hlen + offset + sizeof(*check) ||
+	    skb_headlen(skb) < hlen + offset + sizeof(*check))
+		return;
+	check = (__sum16 *)(skb->data + hlen + offset);
+	/* 0 is a datagram without a checksum, and it stays one */
+	if (ip->protocol == IPPROTO_UDP && !*check)
+		return;
+	if (skb_partial_csum_set(skb, hlen, offset))
+		*check = ~csum_tcpudp_magic(ip->saddr, ip->daddr, len - hlen,
+					    ip->protocol, 0);
+}
+
+/*
+ * A packet of TCP may be several segments in one: TCP and a bridge or a tunnel
+ * behind it want to know their size. The host has it from the kernel that sent
+ * them (WASM_NET_TSO) and leaves it in the urgent pointer, which means nothing
+ * without the flag URG. Without it, a packet above the MTU has segments of the
+ * MTU.
  */
 static void wasm_net_rx_gso(struct sk_buff *skb, const struct net_device *dev)
 {
 	const struct iphdr *ip = (const struct iphdr *)skb->data;
-	const struct tcphdr *th;
-	unsigned int hlen;
+	unsigned int hlen, size, told = 0;
+	struct tcphdr *th;
 
-	if (skb->len <= dev->mtu || skb->protocol != htons(ETH_P_IP) ||
+	if (skb->protocol != htons(ETH_P_IP) || skb_headlen(skb) < sizeof(*ip) ||
 	    ip->protocol != IPPROTO_TCP || ip_is_fragment(ip))
 		return;
 	hlen = ip->ihl * 4;
 	if (hlen < sizeof(*ip) || skb_headlen(skb) < hlen + sizeof(*th))
 		return;
-	th = (const struct tcphdr *)(skb->data + hlen);
+	th = (struct tcphdr *)(skb->data + hlen);
+	if (!th->urg) {
+		told = ntohs(th->urg_ptr);
+		th->urg_ptr = 0;
+	}
 	hlen += th->doff * 4;
 	if (hlen >= dev->mtu)
 		return;
-	skb_shinfo(skb)->gso_size = dev->mtu - hlen;
-	skb_shinfo(skb)->gso_segs = DIV_ROUND_UP(skb->len - hlen,
-						 dev->mtu - hlen);
+	size = dev->mtu - hlen;
+	if (told >= TCP_MIN_MSS && told < size)
+		size = told;
+	if (skb->len <= hlen + size)
+		return;
+	skb_shinfo(skb)->gso_size = size;
+	skb_shinfo(skb)->gso_segs = DIV_ROUND_UP(skb->len - hlen, size);
 	skb_shinfo(skb)->gso_type = SKB_GSO_TCPV4;
 }
 
@@ -162,15 +216,13 @@ static int wasm_net_poll(struct napi_struct *napi, int budget)
 			}
 		}
 		if (!skb) {
-			/* the host drops the frame */
+			/* no memory: the host keeps the frame */
 			wasm_host_net_rx(segs, 0);
-			dev->stats.rx_dropped++;
-			done++;
-			continue;
+			break;
 		}
 		wasm_host_net_rx(segs, wasm_net_segs(segs, skb));
 		skb->protocol = eth_type_trans(skb, dev);
-		skb->ip_summed = CHECKSUM_UNNECESSARY;
+		wasm_net_rx_csum(skb);
 		wasm_net_rx_gso(skb, dev);
 		dev->stats.rx_packets++;
 		dev->stats.rx_bytes += len;
@@ -197,6 +249,8 @@ static int wasm_net_up(struct net_device *dev)
 
 	napi_enable(&net->napi);
 	netif_carrier_on(dev);
+	/* the carrier was there before, so nothing else turns "unknown" into "up" */
+	WRITE_ONCE(dev->operstate, IF_OPER_UP);
 	netif_start_queue(dev);
 	/* what came before */
 	napi_schedule(&net->napi);
@@ -258,6 +312,7 @@ static void wasm_net_get_stats(struct net_device *dev,
 static const struct ethtool_ops wasm_net_ethtool_ops = {
 	.get_drvinfo		= wasm_net_get_drvinfo,
 	.get_link		= ethtool_op_get_link,
+	.get_ts_info		= ethtool_op_get_ts_info,
 	.get_sset_count		= wasm_net_get_sset_count,
 	.get_strings		= wasm_net_get_strings,
 	.get_ethtool_stats	= wasm_net_get_stats,
