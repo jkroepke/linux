@@ -118,12 +118,18 @@ static void do_undef(struct pt_regs *regs)
 /* a tracer tells entry from exit by x7, as on arm64 */
 static void syscall_trace_exit(struct pt_regs *regs)
 {
-	if (test_thread_flag(TIF_SYSCALL_TRACE)) {
+	/* of now: a tracer may have come during the call, at an event for example */
+	unsigned long flags = read_thread_flags();
+
+	if (flags & _TIF_SYSCALL_TRACE) {
 		u64 x7 = regs->regs[7];
 
 		regs->regs[7] = 1;
 		ptrace_report_syscall_exit(regs, 0);
 		regs->regs[7] = x7;
+	} else if (flags & _TIF_SINGLESTEP) {
+		/* the step ends before the next instruction */
+		force_sig_fault(SIGTRAP, TRAP_TRACE, (void __user *)regs->pc);
 	}
 }
 
@@ -176,7 +182,6 @@ static void do_syscall(struct pt_regs *regs)
 	else
 		regs->regs[0] = -ENOSYS;
 
-	/* a tracer may have come during the call: at an event, for example */
 trace_exit:
 	syscall_trace_exit(regs);
 }
@@ -326,10 +331,6 @@ void wasm_user_loop(void)
 		switch (ev) {
 		case A64_EV_SYSCALL:
 			do_syscall(regs);
-			/* the step ends before the next instruction */
-			if (unlikely(test_thread_flag(TIF_SINGLESTEP)))
-				force_sig_fault(SIGTRAP, TRAP_TRACE,
-						(void __user *)regs->pc);
 			break;
 		case A64_EV_FAULT:
 			do_fault(regs);
