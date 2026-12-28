@@ -16,10 +16,12 @@
 #include <asm/pcpu.h>
 #define wasm_irq_enabled	(wasm_pcpu()->irq_enabled)
 #define wasm_irq_count		(wasm_pcpu()->irq_count)
+#define wasm_cond_count	(wasm_pcpu()->cond_count)
 #define wasm_ipi_waits()	(*(volatile unsigned int *)wasm_pcpu()->pending)
 #else
 extern unsigned long wasm_irq_enabled;
 extern unsigned long wasm_irq_count;
+extern unsigned long wasm_cond_count;
 #define wasm_ipi_waits()	0
 #endif
 void wasm_irq_poll(void);
@@ -67,6 +69,28 @@ static inline int arch_irqs_disabled_flags(unsigned long flags)
 static inline int arch_irqs_disabled(void)
 {
 	return !wasm_irq_enabled;
+}
+
+/*
+ * need_resched(). A loop that enables no interrupts and only asks there never
+ * sees the tick, which sets the flag: it would hold the CPU until it ends. So
+ * this is a place that polls, too.
+ */
+static inline void wasm_resched_poll(void)
+{
+	if (wasm_irq_enabled)
+		arch_local_irq_enable();
+}
+
+/* cond_resched(). It may sleep, so the host can get a turn as well */
+#define WASM_COND_POLL	64
+void wasm_cond_poll(void);
+
+static inline void wasm_cond_resched(void)
+{
+	wasm_resched_poll();
+	if (__builtin_expect(++wasm_cond_count >= WASM_COND_POLL, 0))
+		wasm_cond_poll();
 }
 
 #endif

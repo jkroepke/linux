@@ -31,8 +31,14 @@
 #define WASM_SLICE		100000
 /* what a system call or a fault counts, so that many of them end a slice */
 #define WASM_ENTRY_COST		500
-/* the host gets a turn of its event loop this often while user code runs */
+/* the host gets a turn of its event loop this often */
 #define WASM_YIELD_NS		(5 * NSEC_PER_MSEC)
+/*
+ * Some calls take milliseconds, and WASM_ENTRY_COST does not know that. So the
+ * clock is looked at after so many calls and faults, and sooner after it said
+ * that the slice took too long. Each look costs as much as an empty call.
+ */
+#define WASM_CLOCK_CALLS	64
 
 #ifndef CONFIG_SMP
 struct a64_info *wasm_cpu_info;
@@ -186,29 +192,58 @@ trace_exit:
 	syscall_trace_exit(regs);
 }
 
-/* The clock, the interrupts and the host: at the end of a slice */
-static void slice_end(void)
-{
 #ifdef CONFIG_SMP
 #define last_yield	(wasm_pcpu()->last_yield)
 #else
-	static u64 last_yield;
+static u64 last_yield;
 #endif
-	u64 now;
 
+/* The host gets a turn if its last one was long ago */
+static void host_turn(void)
+{
+	if (wasm_clock_ns() - last_yield < WASM_YIELD_NS)
+		return;
+	wasm_host_yield();
+	last_yield = wasm_clock_ns();
+	local_irq_disable();
+	wasm_do_irqs();
+	local_irq_enable();
+}
+
+/*
+ * Sleeps until an interrupt. This is a turn of the host, too: a program that
+ * goes on must not wait for another one. If it was short, an interrupt may have
+ * come before, and the host had none.
+ */
+void wasm_idle(s64 ms)
+{
+	u64 start = wasm_clock_ns(), now;
+
+	wasm_host_idle(ms);
+	now = wasm_clock_ns();
+	if (now - start >= 100 * NSEC_PER_USEC)
+		last_yield = now;
+}
+
+/* cond_resched() of a long call (asm/irqflags.h) */
+void wasm_cond_poll(void)
+{
+	wasm_cond_count = 0;
+	if (irqs_disabled())
+		return;
+	wasm_irq_poll();
+	if (!preempt_count() && system_state == SYSTEM_RUNNING)
+		host_turn();
+}
+
+/* The clock, the interrupts and the host: at the end of a slice */
+static void slice_end(void)
+{
 	local_irq_disable();
 	wasm_timer_poll(true);
 	wasm_do_irqs();
 	local_irq_enable();
-
-	now = wasm_clock_ns();
-	if (now - last_yield >= WASM_YIELD_NS) {
-		wasm_host_yield();
-		last_yield = wasm_clock_ns();
-		local_irq_disable();
-		wasm_do_irqs();
-		local_irq_enable();
-	}
+	host_turn();
 }
 
 /* schedule() of a task that runs user code: another CPU may go on with it */
@@ -280,7 +315,8 @@ void wasm_user_loop(void)
 	struct pt_regs *regs = current_pt_regs();
 	struct a64_info *info = wasm_cpu_info;
 	u64 slice_start = info->icount;
-	u32 used = WASM_SLICE;
+	u32 used = WASM_SLICE, calls = 0, look = 1;
+	u64 began = 0;
 
 	local_irq_enable();
 	for (;;) {
@@ -298,12 +334,15 @@ void wasm_user_loop(void)
 #endif
 			slice_start = info->icount;
 			used = 0;
+			began = wasm_clock_ns();
 		}
 
 		while ((flags = read_thread_flags()) & _TIF_WORK_MASK) {
 			if (flags & _TIF_NEED_RESCHED) {
 				schedule_user();
-				/* others ran: the slice starts again */
+				/* tasks that take turns may not end a slice for long */
+				host_turn();
+				/* others ran: the slice starts again, but not its time */
 				slice_start = info->icount;
 				used = 0;
 			}
@@ -358,6 +397,14 @@ void wasm_user_loop(void)
 			/* the budget is used up, or the host wants a look */
 			used = WASM_SLICE;
 			break;
+		}
+		if (++calls >= look) {
+			calls = 0;
+			look = min(look * 2, WASM_CLOCK_CALLS);
+			if (wasm_clock_ns() - began >= WASM_YIELD_NS) {
+				used = WASM_SLICE;
+				look = 1;
+			}
 		}
 	}
 }

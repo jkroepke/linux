@@ -71,6 +71,7 @@ void wasm_do_irqs(void)
 
 #ifndef CONFIG_SMP
 unsigned long wasm_irq_count;
+unsigned long wasm_cond_count;
 #endif
 
 /* interrupts were just enabled (asm/irqflags.h) */
