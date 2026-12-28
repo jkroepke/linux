@@ -210,6 +210,21 @@ static void host_turn(void)
 	local_irq_enable();
 }
 
+/*
+ * Sleeps until an interrupt. This is a turn of the host, too: a program that
+ * goes on must not wait for another one. If it was short, an interrupt may have
+ * come before, and the host had none.
+ */
+void wasm_idle(s64 ms)
+{
+	u64 start = wasm_clock_ns(), now;
+
+	wasm_host_idle(ms);
+	now = wasm_clock_ns();
+	if (now - start >= 100 * NSEC_PER_USEC)
+		last_yield = now;
+}
+
 /* cond_resched() of a long call (asm/irqflags.h) */
 void wasm_cond_poll(void)
 {

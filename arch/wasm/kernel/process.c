@@ -168,7 +168,7 @@ void arch_cpu_idle(void)
 #else
 	if (!wasm_irq_pending && ms != 0)
 #endif
-		wasm_host_idle(ms);
+		wasm_idle(ms);
 	wasm_timer_poll(false);
 	wasm_do_irqs();
 }

@@ -84,5 +84,6 @@ void wasm_do_irqs(void);
 
 /* kernel/traps.c */
 void wasm_user_loop(void) __noreturn;
+void wasm_idle(s64 ms);
 
 #endif
