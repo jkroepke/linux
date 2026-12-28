@@ -10,10 +10,9 @@
 # newer) then makes the memory and the table 32-bit: pointers stay i64 in
 # the code and are wrapped where they are used as an address. An engine
 # checks the bounds of every access to a 64-bit memory, and not every
-# browser has one. It also takes out the functions that nothing refers to:
-# wasm-ld could only do that together with sections such as the initcalls,
-# which nothing refers to either (--no-gc-sections). The code of the other
-# functions stays as it is.
+# browser has one. It also takes out the functions that nothing refers to,
+# which --whole-archive and --no-gc-sections keep. The code of the others
+# stays the same.
 
 set -e
 
