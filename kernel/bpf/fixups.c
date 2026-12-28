@@ -2542,7 +2542,11 @@ next_insn:
 		insn++;
 	}
 
-	env->prog->aux->stack_depth = subprogs[0].stack_depth;
+	/* Keep the MAX_BPF_STACK of a program with tail calls: the interpreter
+	 * runs the next program on the same stack.
+	 */
+	env->prog->aux->stack_depth = max_t(u32, env->prog->aux->stack_depth,
+					    subprogs[0].stack_depth);
 	for (i = 0; i < env->subprog_cnt; i++) {
 		int delta = timed_may_goto ? 2 : 1;
 		int subprog_start = subprogs[i].start;
