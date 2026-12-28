@@ -78,8 +78,11 @@ static inline void read_clock(unsigned int c, struct timespec *ts)
 		sec = d->ts[c].sec;
 		ns = d->ts[c].nsec;
 		if (c < WASM_VDSO_REALTIME_COARSE) {
-			ns += (counter() - d->cycle_last) *
-			      (c == WASM_VDSO_RAW ? d->raw_mult : d->mult);
+			s64 delta = counter() - d->cycle_last;
+
+			/* the clock of this CPU may be a bit behind the one that set it */
+			if (delta > 0)
+				ns += delta * (c == WASM_VDSO_RAW ? d->raw_mult : d->mult);
 			ns >>= d->shift;
 		}
 		rmb();

@@ -63,10 +63,12 @@ do {									\
 /*
  * A CPU is a thread of the browser, and the thread of the CPU that this one
  * waits for may not run: on a busy computer, or because this CPU has just
- * taken its core. So a wait that lasts gives the core back in between.
+ * taken its core. So a wait that lasts gives the core back in between, and an
+ * unlock wakes the CPUs that sleep in the row of its lock (asm/spinlock.h):
+ * the row is fair, everybody in it waits for the next one to wake up.
  */
-#define WASM_SPINS	1000
-void wasm_spin_nap(void);
+#define WASM_SPINS	2000
+void wasm_spin_nap(const volatile void *ptr, unsigned long val, int size);
 #define smp_cond_load_relaxed(ptr, cond_expr)				\
 ({									\
 	__typeof__(ptr) __PTR = (ptr);					\
@@ -77,8 +79,11 @@ void wasm_spin_nap(void);
 		if (cond_expr)						\
 			break;						\
 		cpu_relax();						\
-		if (++__spins >= WASM_SPINS)				\
-			wasm_spin_nap();				\
+		if (++__spins >= WASM_SPINS) {				\
+			wasm_spin_nap(__PTR, (unsigned long)VAL,	\
+				      sizeof(*__PTR));			\
+			__spins = 0;					\
+		}							\
 	}								\
 	(__typeof__(*ptr))VAL;						\
 })
