@@ -192,11 +192,20 @@ void wasm_cpu_relax(void)
 }
 
 #ifdef CONFIG_SMP
-void wasm_spin_nap(void)
-{
-	static int nobody;	/* wakes it: a wait for a time */
+int wasm_nappers;
 
-	__builtin_wasm_memory_atomic_wait32(&nobody, 0, 50 * NSEC_PER_USEC);
+/* The CPU sleeps for 50 us, or until an unlock wakes it: only a word can */
+void wasm_spin_nap(const volatile void *ptr, unsigned long val, int size)
+{
+	static int nobody;
+
+	if (size != sizeof(int)) {
+		ptr = &nobody;
+		val = 0;
+	}
+	__atomic_fetch_add(&wasm_nappers, 1, __ATOMIC_SEQ_CST);
+	__builtin_wasm_memory_atomic_wait32((int *)ptr, val, 50 * NSEC_PER_USEC);
+	__atomic_fetch_sub(&wasm_nappers, 1, __ATOMIC_SEQ_CST);
 }
 #endif
 
