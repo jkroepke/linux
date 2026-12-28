@@ -11,6 +11,7 @@
 #include <linux/seq_file.h>
 #include <linux/screen_info.h>
 #include <linux/cpu.h>
+#include <linux/smp.h>
 #include <linux/mm.h>
 #include <linux/of_fdt.h>
 #include <linux/random.h>
@@ -23,8 +24,6 @@
 #include <asm/elf.h>
 #include <asm/cpu.h>
 #include <asm/hwcap.h>
-
-void wasm_smp_init(void);
 
 /* set by wasm-ld: the end of the image with its bss and its first stack */
 extern char __heap_base[];
@@ -54,6 +53,8 @@ static void find_memory_order(void) { }
  * initramfs are in that memory. The arguments are i64 in wasm: the host
  * passes BigInts.
  */
+void wasm_boot_params(unsigned long ram, const char *cmdline,
+		      unsigned long initrd, unsigned long initrd_size);
 __visible void wasm_boot_params(unsigned long ram, const char *cmdline,
 				unsigned long initrd, unsigned long initrd_size)
 {

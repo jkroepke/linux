@@ -15,6 +15,8 @@
 #include <asm/elf.h>
 #include <asm/vdso_data.h>
 
+#include "../../../kernel/time/timekeeping_internal.h"
+
 static const unsigned char vdso_image[] = {
 #include "vdso-image.h"
 };
