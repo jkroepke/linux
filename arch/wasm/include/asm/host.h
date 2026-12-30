@@ -87,5 +87,6 @@ void wasm_do_irqs(void);
 void wasm_user_loop(void) __noreturn;
 void wasm_idle(s64 ms);
 extern atomic_t wasm_host_owes;
+extern struct task_struct *wasm_host_asker;
 
 #endif

@@ -143,6 +143,7 @@ static int wasm_gcm_crypt(struct aead_request *req, int enc)
 	if (!ndst)
 		return wasm_gcm_sw(req, enc);
 	memcpy_from_sglist(aad, req->src, 0, req->assoclen);
+	WRITE_ONCE(wasm_host_asker, current);
 	atomic_inc(&wasm_host_owes);
 	if (!wasm_host_gcm_crypt(req, ctx->key, enc, segs, nsrc, ndst, req->iv,
 				 aad, req->assoclen, tag))

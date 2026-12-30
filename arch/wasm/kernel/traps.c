@@ -33,7 +33,7 @@
 #define WASM_ENTRY_COST		500
 /* the host gets a turn of its event loop this often */
 #define WASM_YIELD_NS		(5 * NSEC_PER_MSEC)
-/* or this often while the kernel waits for an answer of it */
+/* or this often while another task waits for an answer of it */
 #define WASM_OWED_NS		(500 * NSEC_PER_USEC)
 /*
  * Some calls take milliseconds, and WASM_ENTRY_COST does not know that. So the
@@ -201,16 +201,20 @@ static u64 last_yield;
 #endif
 
 /*
- * How many answers of the host the kernel waits for. They need a turn of the
- * host: a program that keeps the CPU busy gives it one sooner then.
+ * How many answers of the host the kernel waits for, and the task that asked
+ * last. They need a turn of the host: a program that keeps the CPU busy gives it
+ * one sooner then. Not the one that asked: it asks for more, or it sleeps.
  */
 atomic_t wasm_host_owes = ATOMIC_INIT(0);
+struct task_struct *wasm_host_asker;
 
 /* The host gets a turn if its last one was long ago */
 static void host_turn(void)
 {
-	u64 wait = atomic_read(&wasm_host_owes) ? WASM_OWED_NS : WASM_YIELD_NS;
+	u64 wait = WASM_YIELD_NS;
 
+	if (atomic_read(&wasm_host_owes) && READ_ONCE(wasm_host_asker) != current)
+		wait = WASM_OWED_NS;
 	if (wasm_clock_ns() - last_yield < wait)
 		return;
 	wasm_host_yield();
