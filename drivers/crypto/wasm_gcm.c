@@ -17,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/scatterlist.h>
 #include <linux/workqueue.h>
+#include <asm/host.h>
 #include <asm/hostdev.h>
 
 /* a piece of memory; the layout is that of the host */
@@ -31,8 +32,9 @@ struct wasm_gcm_seg {
  * key, or a negative errno. gcm_free: nothing uses that number any more.
  * gcm_crypt: starts a request: 1 encrypts; the pieces are the ones of the source
  * and then the ones of the destination, both behind the @assoclen bytes at @aad.
- * The host has read the source when the call returns. gcm_done: the next request
- * that is done, 0 if there is none, and its errno: the destination is written.
+ * The host has read the source when the call returns; a negative errno: it did
+ * not take the request. gcm_done: the next request that is done, 0 if there is
+ * none, and its errno: the destination is written.
  */
 WASM_HOSTDEV(gcm_open) int wasm_host_gcm_open(void);
 WASM_HOSTDEV(gcm_key) int wasm_host_gcm_key(const u8 *key, unsigned int len);
@@ -46,7 +48,8 @@ WASM_HOSTDEV(gcm_done) unsigned long wasm_host_gcm_done(int *err);
 #define WASM_GCM_SEGS	20	/* of the source, and of the destination */
 #define WASM_GCM_AAD	32
 
-static unsigned int wasm_gcm_min = 1024;
+/* on an M4 in Chrome: 4 KiB are 30 % faster by the host, 1 KiB is not */
+static unsigned int wasm_gcm_min = 2048;
 module_param_named(min, wasm_gcm_min, uint, 0644);
 MODULE_PARM_DESC(min, "shorter messages are for the code of the kernel");
 
@@ -140,9 +143,12 @@ static int wasm_gcm_crypt(struct aead_request *req, int enc)
 	if (!ndst)
 		return wasm_gcm_sw(req, enc);
 	memcpy_from_sglist(aad, req->src, 0, req->assoclen);
-	return wasm_host_gcm_crypt(req, ctx->key, enc, segs, nsrc, ndst,
-				   req->iv, aad, req->assoclen, tag) ?:
-	       -EINPROGRESS;
+	atomic_inc(&wasm_host_owes);
+	if (!wasm_host_gcm_crypt(req, ctx->key, enc, segs, nsrc, ndst, req->iv,
+				 aad, req->assoclen, tag))
+		return -EINPROGRESS;
+	atomic_dec(&wasm_host_owes);
+	return wasm_gcm_sw(req, enc);
 }
 
 static int wasm_gcm_encrypt(struct aead_request *req)
@@ -160,9 +166,12 @@ static void wasm_gcm_work(struct work_struct *work)
 	struct aead_request *req;
 	int err;
 
-	while ((req = (void *)wasm_host_gcm_done(&err)))
+	while ((req = (void *)wasm_host_gcm_done(&err))) {
+		atomic_dec(&wasm_host_owes);
 		aead_request_complete(req, err);
+	}
 }
+
 static DECLARE_WORK(wasm_gcm_bh, wasm_gcm_work);
 
 static irqreturn_t wasm_gcm_interrupt(int irq, void *data)
@@ -222,7 +231,12 @@ static int __init wasm_gcm_register(void)
 	if (wasm_host_gcm_open() < 0)
 		return -ENODEV;
 	err = request_irq(WASM_IRQ_GCM, wasm_gcm_interrupt, 0, "gcm", NULL);
-	return err ?: crypto_register_aead(&wasm_gcm_alg);
+	if (err)
+		return err;
+	err = crypto_register_aead(&wasm_gcm_alg);
+	if (err)
+		free_irq(WASM_IRQ_GCM, NULL);
+	return err;
 }
 module_init(wasm_gcm_register);
 
