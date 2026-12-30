@@ -831,4 +831,14 @@ source "drivers/crypto/starfive/Kconfig"
 source "drivers/crypto/inside-secure/eip93/Kconfig"
 source "drivers/crypto/ti/Kconfig"
 
+config CRYPTO_DEV_WASM_GCM
+	bool "AES-GCM by the Web Crypto API of the host"
+	depends on WASM
+	select CRYPTO_AEAD
+	select CRYPTO_AES
+	select CRYPTO_GCM
+	help
+	  Gives long messages of AES-GCM, such as the records of kernel TLS, to
+	  the browser, which uses the AES instructions of the computer.
+
 endif # CRYPTO_HW
