@@ -33,7 +33,8 @@
 #define WASM_ENTRY_COST		500
 /* the host gets a turn of its event loop this often */
 #define WASM_YIELD_NS		(5 * NSEC_PER_MSEC)
-#define WASM_OWED_NS		(100 * NSEC_PER_USEC)
+/* or this often while the kernel waits for an answer of it */
+#define WASM_OWED_NS		(500 * NSEC_PER_USEC)
 /*
  * Some calls take milliseconds, and WASM_ENTRY_COST does not know that. So the
  * clock is looked at after so many calls and faults, and sooner after it said
