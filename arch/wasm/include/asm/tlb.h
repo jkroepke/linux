@@ -13,12 +13,18 @@ void wasm_flush_range(struct mm_struct *mm, unsigned long start, unsigned long e
 
 static inline void tlb_flush(struct mmu_gather *tlb)
 {
-	/*
-	 * An address space that goes away needs no flush: its ASID is not
-	 * given to another one before all of the cache is dropped.
-	 */
-	if (tlb->fullmm)
+	if (tlb->fullmm) {
+		/*
+		 * An address space that goes away needs no flush: its ASID is
+		 * not given to another one before all of the cache is dropped.
+		 * But tlb_finish_mmu() sets fullmm as well, for one that lives
+		 * on, when another thread is in the middle of an unmap: it may
+		 * have taken entries away that are still in the cache.
+		 */
+		if (atomic_read(&tlb->mm->mm_users))
+			flush_tlb_mm(tlb->mm);
 		return;
+	}
 	wasm_flush_range(tlb->mm, tlb->start, tlb->end);
 }
 
