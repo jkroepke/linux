@@ -2644,7 +2644,8 @@ int wasm_spread(void)
 			__this_cpu_write(crowded, rq_clock(rq));
 		list_for_each_entry_reverse(p, &rq->cfs_tasks, se.group_node) {
 			if (task_on_cpu(rq, p) || p->se.sched_delayed ||
-			    rq_clock_task(rq) - p->se.exec_start < sysctl_sched_migration_cost)
+			    (!wasm_new_task_left(rq, p) &&
+			     rq_clock_task(rq) - p->se.exec_start < sysctl_sched_migration_cost))
 				continue;
 			waits = true;
 			if (!wasm_task_movable(p) || !cpumask_test_cpu(cpu, p->cpus_ptr) ||
@@ -5112,6 +5113,10 @@ void wake_up_new_task(struct task_struct *p)
 	rq = __task_rq_lock(p, &rf);
 	update_rq_clock(rq);
 	post_init_entity_util_avg(p);
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+	/* its wait starts now, not at 0: see wasm_new_task_left() */
+	p->se.exec_start = rq_clock_task(rq);
+#endif
 
 	activate_task(rq, p, en_flags);
 	trace_sched_wakeup_new(p);
