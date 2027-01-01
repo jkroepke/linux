@@ -2986,6 +2986,14 @@ static inline cpumask_t *alloc_user_cpus_ptr(int node)
 	return kmalloc_node(size, GFP_KERNEL, node);
 }
 
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+#include <asm/quiet.h>
+/* there is little to do: the tasks are on one CPU, and the others should sleep */
+#define machine_is_quiet()	READ_ONCE(wasm_quiet)
+#else
+#define machine_is_quiet()	false
+#endif
+
 /* the stack of a task in the middle of a system call belongs to its CPU */
 static inline bool task_may_leave(struct task_struct *p)
 {

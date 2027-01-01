@@ -45,6 +45,7 @@ struct thread_struct {
 #ifdef CONFIG_SMP
 #define wasm_task_movable(p)	((p)->thread.stack_cpu < 0 || READ_ONCE((p)->thread.movable))
 int wasm_spread(void);
+bool wasm_crowded(int cpu);
 void wasm_leave_cpu(int (*fn)(void *), void *arg);
 #endif
 

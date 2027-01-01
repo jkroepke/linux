@@ -56,13 +56,21 @@ different from other ports:
 - **A task that sleeps in the kernel cannot move to another CPU.** Its frames
   are on a stack of the engine, and that belongs to the worker. A task moves
   only where nothing of it is on a stack: before it runs for the first time,
-  and between two slices of user code (`wasm_task_movable()`).
+  between two slices of user code, and at the end of a system call
+  (`wasm_task_movable()`, `go_to()`).
 - **A task is given away late** (`wasm_spread()` in `kernel/sched/core.c`). It
   takes some 25 us to wake the worker of an idle CPU and 100 us until a program
   runs there, but 4 us to switch to it here. So a child starts on the CPU of
   its parent, and only what has waited behind user code for 0.5 ms goes to an
   idle CPU. Two processes that talk over a pipe took 47 us per round trip with
   the rules of upstream, now 5.6 us (one CPU: 4 to 5 us).
+- **The tasks of a quiet machine gather on CPU 0** (`arch/wasm/kernel/quiet.c`),
+  because to wake a worker costs the computer more than many a task does when it
+  runs for a moment. While all CPUs together are busy for less than 40 % of one,
+  a task goes there at the end of a system call. They spread again when the CPUs
+  are busy for more than 60 %, or when tasks have waited for each other for 20 ms.
+  An idle node of Kubernetes woke its CPUs 400 times per second, now 130 times,
+  and the browser needs 12 % less CPU time for it (Apple M4).
 - **The accessed and dirty bits are set by other CPUs at any time**, as by the
   hardware elsewhere: an entry of a page table changes only by atomic
   operations. A CPU that takes an entry away waits until no CPU is in the

@@ -11157,10 +11157,8 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	if (lb_throttled_hierarchy(p, env->dst_cpu))
 		return 0;
 
-#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
-	if (!wasm_task_movable(p))
+	if (!task_may_leave(p) || machine_is_quiet())
 		return 0;
-#endif
 
 	/*
 	 * We want to prioritize the migration of eligible tasks.
@@ -14479,6 +14477,10 @@ static void nohz_balancer_kick(struct rq *rq)
 	 * busy tick after returning from idle, we will update the busy stats.
 	 */
 	nohz_balance_exit_idle(rq);
+
+	/* nothing to balance, and a kick would wake a CPU */
+	if (machine_is_quiet())
+		return;
 
 	if (READ_ONCE(nohz.has_blocked_load) &&
 	    time_after(now, READ_ONCE(nohz.next_blocked)))

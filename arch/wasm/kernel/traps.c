@@ -24,6 +24,7 @@
 #include <asm/cpu.h>
 #include <asm/host.h>
 #include <asm/mmu_context.h>
+#include <asm/quiet.h>
 #include <asm/syscall.h>
 #include <asm/traps.h>
 #include <asm/unistd.h>
@@ -236,8 +237,10 @@ void wasm_idle(s64 ms)
 {
 	u64 start = wasm_clock_ns(), now;
 
+	wasm_rests(start);
 	wasm_host_idle(ms);
 	now = wasm_clock_ns();
+	wasm_rested(start, now);
 	if (now - start >= 100 * NSEC_PER_USEC)
 		last_yield = now;
 	__this_cpu_write(slept_long, now - start >= NSEC_PER_MSEC);
@@ -299,13 +302,13 @@ static void wake_here(void *task)
 
 /*
  * The task sleeps until @cpu wakes it, and goes on there: with @fn if it is a
- * kernel thread. It may come back here without a move.
+ * kernel thread. It may come back here without a move, and -1 is none.
  */
 static void go_to(int cpu, int (*fn)(void *), void *arg)
 {
 	call_single_data_t *csd = this_cpu_ptr(&move_csd);
 
-	if (READ_ONCE(csd->node.u_flags) & CSD_FLAG_LOCK)
+	if (cpu < 0 || READ_ONCE(csd->node.u_flags) & CSD_FLAG_LOCK)
 		return;		/* the one before is still on its way */
 	INIT_CSD(csd, wake_here, current);
 	current->wake_cpu = cpu;
@@ -356,10 +359,8 @@ void wasm_user_loop(void)
 		if (used >= WASM_SLICE) {
 			slice_end();
 #ifdef CONFIG_SMP
-			int cpu = wasm_spread();
-
-			if (cpu >= 0)
-				go_to(cpu, NULL, NULL);
+			wasm_look();
+			go_to(wasm_spread(), NULL, NULL);
 #endif
 			slice_start = info->icount;
 			used = 0;
@@ -399,6 +400,9 @@ void wasm_user_loop(void)
 		switch (ev) {
 		case A64_EV_SYSCALL:
 			do_syscall(regs);
+#ifdef CONFIG_SMP
+			go_to(wasm_gather(), NULL, NULL);
+#endif
 			break;
 		case A64_EV_FAULT:
 			do_fault(regs);
