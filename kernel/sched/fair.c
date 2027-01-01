@@ -10686,6 +10686,10 @@ static int task_hot(struct task_struct *p, struct lb_env *env)
 	if (sysctl_sched_migration_cost == 0)
 		return 0;
 
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+	if (wasm_new_task_left(env->src_rq, p))
+		return 0;
+#endif
 	delta = rq_clock_task(env->src_rq) - p->se.exec_start;
 
 	return delta < (s64)sysctl_sched_migration_cost;

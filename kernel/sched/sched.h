@@ -4311,4 +4311,21 @@ DEFINE_CLASS_IS_UNCONDITIONAL(sched_change)
 
 #include "ext/ext.h"
 
+#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
+/*
+ * Most parents wait for a new task right away, and then it runs on this CPU
+ * sooner than another one wakes up. When something else runs here than its
+ * parent, such as the child before it, or the parent has gone on for a while,
+ * it has nothing to wait for: an idle CPU may take it at once.
+ */
+#define WASM_PARENT_WAITS	(100 * NSEC_PER_USEC)
+
+static inline bool wasm_new_task_left(struct rq *rq, struct task_struct *p)
+{
+	return !(p->nvcsw + p->nivcsw) &&
+	       (rq->curr != rcu_access_pointer(p->real_parent) ||
+		rq_clock_task(rq) - p->se.exec_start >= WASM_PARENT_WAITS);
+}
+#endif
+
 #endif /* _KERNEL_SCHED_SCHED_H */
