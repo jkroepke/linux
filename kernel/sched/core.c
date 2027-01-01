@@ -2618,17 +2618,31 @@ static struct rq *move_queued_task(struct rq *rq, struct rq_flags *rf,
  * there was always one for WASM_CROWDED, the current task goes instead:
  * returns the CPU, or -1. Not sooner: the code of a program is new to the
  * emulator of the other CPU, which costs more than most tasks wait.
+ *
+ * On a quiet machine the tasks are here on purpose (arch/wasm/kernel/quiet.c).
+ * They leave only if this CPU had too much to do for WASM_QUIET_CROWDED, and
+ * then it is not quiet any more.
  */
-#define WASM_CROWDED	(100 * NSEC_PER_MSEC)
+#define WASM_CROWDED		(100 * NSEC_PER_MSEC)
+#define WASM_QUIET_CROWDED	(20 * NSEC_PER_MSEC)
+
+DEFINE_PER_CPU(u64, wasm_crowd);
+
+/* Would one more task have to wait on @cpu? */
+bool wasm_crowded(int cpu)
+{
+	struct rq *rq = cpu_rq(cpu);
+
+	return READ_ONCE(rq->cfs.h_nr_runnable) + READ_ONCE(rq->rt.rt_nr_running) >= 2;
+}
 
 int wasm_spread(void)
 {
-	static DEFINE_PER_CPU(u64, crowded);
 	int cpu, this_cpu = smp_processor_id();
 	struct rq *rq = cpu_rq(this_cpu);
 
-	if (READ_ONCE(rq->cfs.h_nr_runnable) < 2) {
-		__this_cpu_write(crowded, 0);
+	if (!wasm_crowded(this_cpu)) {
+		__this_cpu_write(wasm_crowd, 0);
 		return -1;
 	}
 	for_each_cpu(cpu, cpu_active_mask) {
@@ -2640,8 +2654,15 @@ int wasm_spread(void)
 			continue;
 		rq_lock_irqsave(rq, &rf);
 		update_rq_clock(rq);
-		if (!__this_cpu_read(crowded))
-			__this_cpu_write(crowded, rq_clock(rq));
+		if (!__this_cpu_read(wasm_crowd))
+			__this_cpu_write(wasm_crowd, rq_clock(rq));
+		if (machine_is_quiet()) {
+			if (rq_clock(rq) - __this_cpu_read(wasm_crowd) < WASM_QUIET_CROWDED) {
+				rq_unlock_irqrestore(rq, &rf);
+				return -1;
+			}
+			wasm_busy();
+		}
 		list_for_each_entry_reverse(p, &rq->cfs_tasks, se.group_node) {
 			if (task_on_cpu(rq, p) || p->se.sched_delayed ||
 			    (!wasm_new_task_left(rq, p) &&
@@ -2655,12 +2676,12 @@ int wasm_spread(void)
 			break;
 		}
 		if (!found) {
-			waits &= rq_clock(rq) - __this_cpu_read(crowded) >= WASM_CROWDED &&
+			waits &= rq_clock(rq) - __this_cpu_read(wasm_crowd) >= WASM_CROWDED &&
 				 cpumask_test_cpu(cpu, current->cpus_ptr);
 			rq_unlock_irqrestore(rq, &rf);
 			if (!waits)
 				return -1;
-			__this_cpu_write(crowded, 0);
+			__this_cpu_write(wasm_crowd, 0);
 			return cpu;
 		}
 		rq = move_queued_task(rq, &rf, p, cpu);
@@ -3756,6 +3777,9 @@ int select_task_rq(struct task_struct *p, int cpu, int *wake_flags)
 		return task_cpu(p);
 	/* the parent may wait for it now: wasm_spread() */
 	if ((*wake_flags & WF_FORK) && is_cpu_allowed(p, cpu))
+		return cpu;
+	/* it has gathered here, or wasm_spread() has sent it */
+	if (machine_is_quiet() && is_cpu_allowed(p, cpu))
 		return cpu;
 #endif
 	if (p->nr_cpus_allowed > 1 && !is_migration_disabled(p)) {

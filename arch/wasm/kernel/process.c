@@ -91,6 +91,7 @@ struct task_struct *wasm_switch_last(void)
 __visible void wasm_task_entry(void)
 {
 	int (*fn)(void *) = current->thread.kthread_fn;
+	bool pending = IS_ENABLED(CONFIG_SMP) && test_thread_flag(TIF_SIGPENDING);
 
 	if (IS_ENABLED(CONFIG_WASM_SNAPSHOT) && unlikely(wasm_resume_pending)) {
 		/* the task that took the snapshot goes on in a new kernel */
@@ -103,6 +104,13 @@ __visible void wasm_task_entry(void)
 	current->set_child_tid = NULL;
 	WRITE_ONCE(current->thread.movable, false);
 #endif
+	/*
+	 * Then it may come from a system call that a signal has ended. For a new
+	 * task, schedule_tail() forgets a signal that is gone since, but the call
+	 * has to start again.
+	 */
+	if (pending)
+		set_thread_flag(TIF_SIGPENDING);
 	if (fn) {
 		current->thread.kthread_fn = NULL;
 		fn(current->thread.kthread_arg);

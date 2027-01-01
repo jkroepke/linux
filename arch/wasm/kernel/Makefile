@@ -34,4 +34,4 @@ $(obj)/vdso-image.h: $(obj)/vdso.so FORCE
 $(obj)/vdso.o: $(obj)/vdso-image.h
 targets += vdso.so vdso-image.h
 clean-files += vdso.so.o
-obj-$(CONFIG_SMP) += smp.o
+obj-$(CONFIG_SMP) += smp.o quiet.o
