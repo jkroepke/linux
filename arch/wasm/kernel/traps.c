@@ -19,6 +19,7 @@
 #include <linux/smp.h>
 #include <linux/swap.h>
 #include <linux/syscalls.h>
+#include <linux/tick.h>
 #include <linux/uaccess.h>
 #include <asm/cpu.h>
 #include <asm/host.h>
@@ -224,6 +225,8 @@ static void host_turn(void)
 	local_irq_enable();
 }
 
+static DEFINE_PER_CPU(bool, slept_long);
+
 /*
  * Sleeps until an interrupt. This is a turn of the host, too: a program that
  * goes on must not wait for another one. If it was short, an interrupt may have
@@ -237,6 +240,18 @@ void wasm_idle(s64 ms)
 	now = wasm_clock_ns();
 	if (now - start >= 100 * NSEC_PER_USEC)
 		last_yield = now;
+	__this_cpu_write(slept_long, now - start >= NSEC_PER_MSEC);
+}
+
+/*
+ * The idle loop lets the tick run for one more time before it stops it, in case
+ * that there is work again soon. Here this tick wakes a thread of the host. So not
+ * if the last sleep was a long one: the next one may be, too.
+ */
+void arch_cpu_idle_enter(void)
+{
+	if (__this_cpu_read(slept_long))
+		tick_nohz_idle_stop_tick();
 }
 
 /* cond_resched() of a long call (asm/irqflags.h) */
